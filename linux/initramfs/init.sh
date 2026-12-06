@@ -41,6 +41,16 @@ e5_mobile_start() {
 
 /bin/busybox --install -s /bin
 /bin/busybox --install -s /sbin
+# a full rootfs has the real tools too: a busybox link in /bin or /sbin must
+# not hide them (busybox less has no +G, mke2fs/lsof/setfont are cut down).
+# only names that exist as real files are checked: few forks at boot
+for f in /usr/bin/* /usr/sbin/* /sbin/*; do
+	[ -f "$f" ] && [ ! -L "$f" ] || continue
+	b=${f##*/}
+	for l in /bin/$b /sbin/$b; do
+		[ "$l" != "$f" ] && [ -L "$l" ] && [ "$(readlink "$l")" = /bin/busybox ] && rm -f "$l"
+	done
+done
 mkdir -p /proc /sys /dev /tmp /root /run
 # on the sd rootfs these came over from the initramfs already
 if [ -z "$E6_ROOT" ]; then
