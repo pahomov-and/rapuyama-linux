@@ -215,6 +215,84 @@ static TInt WlanMacRead(RTimer& aTimer, TDes8& aReply, TUint8* aMac){
 	return KErrNone;
 }
 
+#ifdef RB_E72
+// The radio off before the handoff, as Symbian's offline profile does: with the radio on, the DSP is busy
+// with the network at the handoff and the modem runtime under Linux starts out of step with it (its
+// queues full, the firmware's DSP watchdog fires). MTC_STATE_REQ RF_INACTIVE on PN_MTC (0x15), the
+// request e72-gprsd sends from Linux for flight mode; e72-mobile-boot.sh turns the radio on again
+// (MTC NORMAL) once the runtime runs. Symbian's profile is not changed. ISI frames as in WlanMacRead:
+// [3] resource, [4..5] length - 6 (LE), [8] transaction, [9] message, [10..] data.
+const TUint8 KPnMtc=0x15;
+const TUint8 KMtcStateReq=0x01, KMtcStateResp=0x64, KMtcQueryReq=0x02, KMtcQueryResp=0x65;
+const TUint8 KMtcRfInactive=0x0a;
+
+// one request on an open channel: the reply with aResp from aRes, or an error
+static TInt IscCall(RIscApi& aIsc, RTimer& aTimer, TUint8 aRes, TUint8 aTid, TUint8 aMsg,
+		TUint8 aD0, TUint8 aD1, TUint8 aResp, TDes8& aReply){
+	TBuf8<12> q; q.FillZ(12);
+	q[3]=aRes; q[4]=6; q[8]=aTid; q[9]=aMsg; q[10]=aD0; q[11]=aD1;
+	TInt r=aIsc.Send(q);
+	if(r!=KErrNone){return r;}
+	TRequestStatus deadline;
+	aTimer.After(deadline, KIscWait);
+	r=KErrTimedOut;
+	for(TInt packet=0;packet<16;++packet){ // skip indications and other resources' packets
+		TRequestStatus rs; TUint16 needed=0;
+		aReply.Zero();
+		aIsc.Receive(rs, aReply, needed);
+		r=IscWait(rs, deadline);
+		if(r==KErrTimedOut){aIsc.ReceiveCancel(); User::WaitForRequest(rs); break;}
+		if(r!=KErrNone){break;}
+		if(aReply.Length()>=11 && aReply[3]==aRes && aReply[8]==aTid && aReply[9]==aResp){break;}
+		r=KErrCorrupt;
+	}
+	aTimer.Cancel(); User::WaitForRequest(deadline);
+	return r;
+}
+
+static void RadioOff(){
+	RTimer timer;
+	TUint8* buf=(TUint8*)User::Alloc(1024);
+	if(!buf || timer.CreateLocal()!=KErrNone){User::Free(buf); L(_L8("radio: no timer/heap\n")); return;}
+	TPtr8 reply(buf, 0, 1024);
+	// a failed open is left alone, as in WlanMacRead (ROM RIscApi panics on OpenCancel/Close)
+	TAny* m1=User::Alloc(sizeof(RIscApi));
+	TAny* m2=User::Alloc(sizeof(TRequestStatus));
+	if(!m1 || !m2){timer.Close(); User::Free(buf); return;}
+	RIscApi& isc=*new(m1) RIscApi;
+	TRequestStatus& st=*new(m2) TRequestStatus;
+	TRequestStatus deadline;
+	isc.Open(0x20, st);
+	timer.After(deadline, KIscWait);
+	TInt r=IscWait(st, deadline);
+	timer.Cancel(); User::WaitForRequest(deadline);
+	if(r!=KErrNone){Lf(_L8("radio: isc open=%d\n"), r); timer.Close(); User::Free(buf); return;}
+	TUint8 tid=0x60;
+	r=IscCall(isc, timer, KPnMtc, ++tid, KMtcQueryReq, 0, 0, KMtcQueryResp, reply);
+	if(r==KErrNone && reply[10]==KMtcRfInactive && reply[11]==KMtcRfInactive){
+		L(_L8("radio: already off (offline profile)\n"));
+	}else{
+		Lf(_L8("radio: state %02x -> %02x, off\n"), r==KErrNone ? reply[10] : 0xff, r==KErrNone ? reply[11] : 0xff);
+		r=IscCall(isc, timer, KPnMtc, ++tid, KMtcStateReq, KMtcRfInactive, 0, KMtcStateResp, reply);
+		Lf(_L8("radio: MTC_STATE_REQ RF_INACTIVE=%d status %02x\n"), r, r==KErrNone ? reply[10] : 0xff);
+		// until the modem reports it (current and target RF_INACTIVE), at most 10 s
+		TInt i=0;
+		for(; r==KErrNone && i<20; ++i){
+			User::After(500000);
+			if(IscCall(isc, timer, KPnMtc, ++tid, KMtcQueryReq, 0, 0, KMtcQueryResp, reply)==KErrNone &&
+			   reply[10]==KMtcRfInactive && reply[11]==KMtcRfInactive){break;}
+		}
+		Lf(_L8("radio: off after %d ms (state %02x %02x)\n"), (i+1)*500, reply.Length()>11 ? reply[10] : 0xff,
+			reply.Length()>11 ? reply[11] : 0xff);
+		User::After(1000000);   // let the DSP finish the last frames
+	}
+	isc.Close();
+	User::Free(m1); User::Free(m2);
+	timer.Close();
+	User::Free(buf);
+}
+#endif
+
 static void WlanMacFile(){
 	RTimer timer;
 	TUint8* buf=(TUint8*)User::Alloc(1024);
@@ -694,6 +772,9 @@ GLDEF_C TInt E32Main(){
 	// puts the reset on symbian's clock (needed to tell a fixed deadline from
 	// a period, see docs/modem-reset-findings.md for the E6 method)
 	Lf(_L8("handoff symbian tick=%u ms\n"), User::NTickCount());
+#endif
+#ifdef RB_E72
+	RadioOff();   // the modem idle at the handoff, whatever Symbian's profile (see RadioOff)
 #endif
 #ifdef RB_E72
 	// the E72 has no rtc for linux: hand over symbian's clock as
