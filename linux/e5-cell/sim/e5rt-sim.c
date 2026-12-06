@@ -984,6 +984,29 @@ static void patches(void)
 		thumb16(FW(0xc6354a04, (E72_RESET_A_SITE+2u)), 0x46c0);
 		thumb16(FW(0xc6354a06, (E72_RESET_A_SITE+4u)), 0x46c0);
 	}
+#ifdef E72_FW091004
+	/* e72-linux: simlock_storage.c:1201 (c636c546). There is no secure world under Linux: the runtime
+	 * answers every secure service with -1 (identity_runtime.c). c636c4xx calls c6366628(.., mode 2),
+	 * which then returns the -1 of c6370580, and asserts on it: assert c63de19c = reset 0xd. The code after
+	 * the assert takes the error path (r5 = 2), the result every other call of c6366628 gives at boot (112
+	 * secure item queries, mode != 2 returns 0xa) and that its 4 other callers handle without an assert.
+	 * Seen once per boot about 15 min after the GPRS attach (rec/008: task 0e asked secure item 1 at
+	 * 1072.96 s, task 1b asserted at 1073.275 s, e72rt exit 120; earlier recordings were shorter or had
+	 * lost the SIM link before it). NOP the bl to the assert, keep the error path. */
+	static const unsigned char simlock_assert[] = {
+		0xfa, 0xf7, 0x76, 0xf8,	/* c636c538 bl c6366628 */
+		0x41, 0x1c, 0x06, 0xd1,	/* adds r1, r0, #1; bne c636c54e */
+		0x69, 0x4a, 0x6a, 0xa1, 0x6e, 0xa0,	/* ldr r2, =0x4b1; adr r1, file; adr r0, expr */
+		0x71, 0xf0, 0x29, 0xfe,	/* c636c546 bl c63de19c (assert) */
+		0x08, 0xe0,		/* b c636c55e: r5 = 2 */
+	};
+	if (!memcmp((void *)0xc636c538u, simlock_assert, sizeof(simlock_assert))) {
+		thumb16(0xc636c546u, 0x46c0);
+		thumb16(0xc636c548u, 0x46c0);
+	} else {
+		fprintf(stderr, "simlock assert site c636c546: unexpected code, not patched\n");
+	}
+#endif
 }
 
 static char altstack[65536];
