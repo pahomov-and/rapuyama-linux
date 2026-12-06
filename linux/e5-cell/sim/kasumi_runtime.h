@@ -5,4 +5,7 @@
 
 void isi_kasumi_patches(void);
 int isi_kasumi_selftest(void);
+#ifdef E72_FW091004
+int isi_gea_selftest(void);
+#endif
 #endif

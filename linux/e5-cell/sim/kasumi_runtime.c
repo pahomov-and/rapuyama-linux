@@ -207,3 +207,34 @@ int isi_kasumi_selftest(void){
 	}
 	puts("original software KASUMI: ETSI 120-bit UMTS f8 through the E5 batch layout, per-record COUNT, selectors patched; UIA1 f9 ETSI sets 1-3 through c66554c7, f8 set 1 through the wrapper c66553d5");return 0;
 }
+
+#ifdef E72_FW091004
+/* e72-linux --gea-selftest: the firmware's GEA3 wrapper c665cc73 as LLC calls it (c65260d4:
+ * data, bytes, Kc, 64, stack: input, direction) with the selector patched to the software path:
+ * two passes restore the data, nothing outside the buffer changes, stack depth per call. */
+int isi_gea_selftest(void){
+	void *(*allocate)(unsigned)=(void *)FW(0xc63c646d, E72_FW_ALLOCATE);
+	void (*release)(void *)=(void *)FW(0xc63c69bf, E72_FW_RELEASE);
+	unsigned char *mem=allocate(320);if(!mem){return 1;}
+	static const unsigned char kc[8]={0x2b,0xd6,0x45,0x9f,0x82,0xc5,0xb3,0x00};
+	memcpy(mem,kc,8);
+	unsigned bad=0,depth=0,unchanged=0;
+	for(unsigned off=0;off<4;off++){
+		for(unsigned len=1;len<=48;len++){
+			unsigned char *buf=mem+96+off;
+			memset(mem+32,0xa5,256);
+			for(unsigned i=0;i<len;i++){buf[i]=(unsigned char)(i*7+1);}
+			const uint32_t a[6]={(uintptr_t)buf,len,(uintptr_t)mem,64,0x12345678u+len,len&1};
+			unsigned d=stack_depth((void *)0xc665cc73u,a,6);if(d>depth){depth=d;}
+			for(unsigned char *p=mem+32;p<mem+288;p++){if((p<buf || p>=buf+len) && *p!=0xa5){bad|=1;fprintf(stderr,"gea: off %u len %u wrote outside at %+d\n",off,len,(int)(p-buf));break;}}
+			int same=1;for(unsigned i=0;i<len;i++){if(buf[i]!=(unsigned char)(i*7+1)){same=0;}}
+			if(same){unchanged++;}
+			call_on_stack(kasumi_stack+2048,(void *)0xc665cc73u,a,6);
+			for(unsigned i=0;i<len;i++){if(buf[i]!=(unsigned char)(i*7+1)){bad|=2;fprintf(stderr,"gea: off %u len %u second pass differs at %u\n",off,len,i);break;}}
+		}
+	}
+	release(mem);
+	printf("GEA3 wrapper software path: 4 x 48 lengths, stack depth %u bytes, unchanged after one pass %u, %s\n",depth,unchanged,bad ? "FAILED" : "passed");
+	return bad ? 1 : 0;
+}
+#endif

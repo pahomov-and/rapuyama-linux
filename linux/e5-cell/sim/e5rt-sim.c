@@ -1814,7 +1814,8 @@ int main(int argc, char **argv)
 	int os_live = link && os_clock && !strcmp(os_clock, "1");
 	const char *sim_device = link ? getenv("E5RT_SIM_DEVICE") : NULL;
 	int identity_test = argc == 3 && !strcmp(argv[2], "--identity-selftest");
-	int kasumi_test = argc == 3 && !strcmp(argv[2], "--kasumi-selftest");
+	int gea_test = argc == 3 && !strcmp(argv[2], "--gea-selftest");	/* e72-linux */
+	int kasumi_test = (argc == 3 && !strcmp(argv[2], "--kasumi-selftest")) || gea_test;
 	if (isi_identity_load(getenv("E5RT_IMEI_FILE"))) {
 		fprintf(stderr, "invalid E5RT_IMEI_FILE (15 digits, Luhn)\n");
 		return 2;
@@ -1976,6 +1977,10 @@ int main(int argc, char **argv)
 	}
 	if (identity_test)
 		return isi_identity_selftest();
+#ifdef E72_FW091004
+	if (gea_test)
+		return isi_gea_selftest();
+#endif
 	if (kasumi_test)
 		return isi_kasumi_selftest();
 	if (soak) {
