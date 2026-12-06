@@ -159,6 +159,9 @@ setsid nice -n -10 env -i PATH="$PATH" $QUIET $DBG_ENV E5RT_IMEI_FILE="$RUN/imei
 rt=$!
 echo $rt > "$RUN/e72rt.pid"
 log "modem runtime started (pid $rt, uptime $(up) s)"
+# mobile data (e72-linux utils/e72-gprsd.c): connects by itself once this script writes "registered",
+# reconnects after a loss; on/off and the APN in e72shell Settings (/etc/e72-mobile.conf). It forks.
+[ -x /usr/bin/e72-gprsd ] && /usr/bin/e72-gprsd && log "mobile data daemon e72-gprsd started"
 [ -n "$REC_DIR" ] && echo "start: uptime $(cut -d' ' -f1 "$UPTIME") s, e72rt pid $rt" >> "$REC_DIR/meta.txt"
 
 # log cap + death watch for the whole boot
