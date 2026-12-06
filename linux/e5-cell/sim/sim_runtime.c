@@ -390,6 +390,28 @@ static void apdu_trace_flush(void){
 		}
 	}
 }
+/* e72-linux: the firmware reads RX portions blindly: after the 2-byte head of a reply it takes 16 bytes
+   per RX handler call. A b4 interrupt latched while the line was off (threshold 1, two more bytes already
+   in) ran that handler with 2 bytes in the FIFO (rec/012 76.299 s, AUTHENTICATE): 14 reads of an empty
+   FIFO returned stale slots, the pointers crossed and the firmware's SIM link hung until reboot (no
+   APDU again, every Authentication Request unanswered -> Location Updating Reject #111). The real
+   controller presumably stalls such a read until the byte arrives; here a read of the data register
+   with the FIFO empty polls the pointers (reg 0x28, low byte producer, high byte consumer) until a byte
+   is there. Bounded by a poll count, not time (no clock record needed in a replay): one poll is a
+   few us, the card sends about 10 bytes per ms. */
+#define SIM_FIFO_WAIT_POLLS	4000u
+static void rx_fifo_wait(void){
+	static unsigned int waits,timeouts;
+	for(unsigned int i=0;i<SIM_FIFO_WAIT_POLLS;i++){
+		struct isi_sim_reg request={0x28,2,0,0};
+		if(reg_io(RR_S_REG_RX_BATCH,0,&request)){fatal("RX FIFO read");}
+		if((request.value&31)!=((request.value>>8)&31)){
+			if(i && ++waits<=8){fprintf(stderr,"SIM: RX FIFO empty on a data read, byte arrived after %u polls (%u)\n",i,waits);}
+			return;
+		}
+	}
+	if(++timeouts<=8){fprintf(stderr,"SIM: RX FIFO empty on a data read, no byte after %u polls (%u)\n",SIM_FIFO_WAIT_POLLS,timeouts);}
+}
 int isi_sim_fault(siginfo_t *info,void *context){
 	uint32_t address=(uint32_t)(uintptr_t)info->si_addr;
 	if(!isi_sim_active() || address<0xc6038300 || address>=0xc6038330){return 0;}
@@ -400,6 +422,7 @@ int isi_sim_fault(siginfo_t *info,void *context){
 	struct isi_mmio access;
 	if(!isi_thumb_mmio(*(uint16_t *)pc,regs,&access) || access.address!=address){fatal("unsupported MMIO instruction");}
 	struct isi_sim_reg request={access.address-0xc6038300,access.size,access.value,access.write};
+	if(device>=0 && !request.write && request.offset==0x24){rx_fifo_wait();}
 	last_pc=pc;access_count++;last_access=request;
 	if(reg_io(RR_S_SIM_TRAP,pc,&request)){
 		fprintf(stderr,"SIM MMIO: pc=%08x offset=%02x size=%u write=%u value=%08x\n",pc,request.offset,request.size,request.write,request.value);
