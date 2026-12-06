@@ -1587,6 +1587,7 @@ static int serve(unsigned seconds)
 
 int main(int argc, char **argv)
 {
+	setvbuf(stdout, NULL, _IOLBF, 0);	/* e72-linux: a log file keeps the last lines before a fault */
 	int link = argc >= 4 && !strcmp(argv[2], "--mdi");
 	quiet = getenv("E5RT_QUIET") != NULL;
 	if (getenv("E5RT_NO_UL_PUT"))
