@@ -9,6 +9,7 @@
 #   e72mem.ko        e5-cell/e72mem, built against build-e72-cell
 #   rapuyama_sim.ko  build-e72-cell/drivers/misc/rapuyama_sim.ko (same kernel build as the Image)
 #   imei             15 digits, written by hand; read only by e72rt (E5RT_IMEI_FILE), never printed here
+#   e72-rec-stop.sh  e72-linux: ends a flight recording into rec/NNN/ (E5RT_REC=1 in debug.env, see below)
 # Steps: same-boot ISASW images (e72mem debugfs) -> /run/e72img (8 MB tmpfs, removed once e72rt has
 # loaded them), sim bridge, phonet0 up at >= 60 s uptime, e72rt live, registration (pnping 20 x 5 s).
 # /run/e72-mobile/state = starting, registered, not-registered, no-imei, bad-imei, too-late, unavailable,
@@ -22,6 +23,7 @@ SLEEP=${SLEEP:-sleep}
 DBG=${DBG:-/sys/kernel/debug}
 IMG=${IMG:-/run/e72img}
 KMSG=${KMSG:-/dev/kmsg}
+ALIGN=${ALIGN:-/proc/cpu/alignment}
 MAXUP=${MAXUP:-90}
 LOG_MAX=262144 LOG_KEEP=65536
 
@@ -51,25 +53,102 @@ done
 touch "$RUN/started"
 state starting
 
+# debug (e72-linux): E:\linux\cell\debug.env with E5RT_*=value lines (e.g. E5RT_TX_DUMP=1) turns the
+# runtime's own traces on for this boot: no E5RT_QUIET, bigger log. Read here, before the image dump, for
+# E5RT_REC (the flight recorder below): the runtime gets a file name in its place.
+QUIET=E5RT_QUIET=1 DBG_ENV= REC= REC_DIR= rt=
+if [ -r "$CELL/debug.env" ]; then
+	for v in $(tr -d '\r' < "$CELL/debug.env" | grep -E '^E5RT_[A-Z0-9_]+=[^ ]*$'); do
+		case "$v" in
+		E5RT_REC=*) REC=${v#E5RT_REC=} ;;	# the last one counts, as in env
+		*) DBG_ENV="$DBG_ENV$v " ;;
+		esac
+	done
+	QUIET= LOG_MAX=4194304 LOG_KEEP=1048576
+	log "debug env: $DBG_ENV${REC:+E5RT_REC=$REC}"
+fi
+
+# flight recorder (e72-linux): E5RT_REC=1 (or on) in debug.env records this run for the offline replayer
+# (the same e72rt under qemu-arm) into $CELL/rec/NNN/: rec.e72rr from the runtime (E5RT_REC=<file>), and
+# from here the 5 images of this boot (the replay needs exactly these, and they leave tmpfs once loaded),
+# meta.txt and, at the end, e72rt.log. e72-rec-stop.sh ends a recording cleanly; this script stays until
+# e72rt has ended, for its exit status. rec/ is private (this phone's SIM and network traffic); meta.txt
+# and the log lines here carry no private values.
+rec_start() {
+	free=$(df -Pk "$CELL" | awk 'NR == 2 { print $4 }')
+	[ "${free:-0}" -ge 65536 ] || { log "no recording: ${free:-?} KB free on the card, it needs 64 MB"; return 1; }
+	# the copy and its sync take seconds; the wait for 60 s below absorbs them, unless the boot is late
+	[ "$(up)" -lt $((MAXUP - 20)) ] || { log "no recording: uptime $(up) s, the copy could delay the start past $MAXUP s"; return 1; }
+	n=0
+	for d in "$CELL"/rec/[0-9][0-9][0-9]; do	# one above the highest: numbers follow time, also after deletes
+		[ -e "$d" ] || continue
+		d=${d##*/}; d=${d#0}; d=${d#0}	# 010 would be octal
+		[ "$d" -gt $n ] && n=$d
+	done
+	[ $n -lt 999 ] || { log "no recording: $CELL/rec/999 exists"; return 1; }
+	REC_DIR=$CELL/rec/$(printf %03d $((n + 1)))
+	mkdir -p "$CELL/rec" && mkdir "$REC_DIR" || { log "no recording: cannot create $REC_DIR"; REC_DIR=; return 1; }
+	cp "$IMG"/*.bin "$REC_DIR/" || { log "no recording: image copy into $REC_DIR failed"; rm -rf "$REC_DIR"; REC_DIR=; return 1; }
+	{
+		echo "e72rt flight recording $REC_DIR (e72-mobile-boot.sh)"
+		echo "kernel: $(uname -srvm)"
+		echo "date: $(date '+%Y-%m-%d %H:%M:%S %z')"
+		echo "uptime: $(cut -d' ' -f1 "$UPTIME") s"
+		echo "e72rt md5: $(md5sum < "$CELL/e72rt" | cut -d' ' -f1)"
+		for f in "$REC_DIR"/*.bin; do echo "image: ${f##*/} $(wc -c < "$f") bytes"; done
+		echo "debug.env:$(rec_env)"
+		rec_align start
+	} > "$REC_DIR/meta.txt"
+	sync	# on the card before e72rt starts: no writeback competes with its start, and a crash keeps them
+	echo "$REC_DIR" > "$RUN/rec"
+	trap rec_end EXIT	# set here, so that an exit before e72rt runs is noted too
+	trap 'exit 143' TERM HUP	# ash runs no EXIT trap when a signal kills it: a shutdown still closes meta.txt
+	log "recording into $REC_DIR"
+}
+rec_env() {	# debug.env for meta.txt: values only of the switches (flags, numbers, firmware addresses)
+	for v in $DBG_ENV E5RT_REC=$REC; do
+		case "${v%%=*}" in
+		E5RT_REC|E5RT_QUIET|E5RT_FIFO|E5RT_*_TRACE|E5RT_*_TRACE_OFF|E5RT_[TR]X_DUMP|E5RT_DUMP_RES) printf ' %s' "$v" ;;
+		E5RT_INV_LOG|E5RT_PERIPH_WATCH|E5RT_NO_*|E5RT_OS_CLOCK|E5RT_DSP_DIRECT|E5RT_MEAS_FILTER) printf ' %s' "$v" ;;
+		*) printf ' %s=<hidden>' "${v%%=*}" ;;	# paths, E5RT_PEER_RX card bytes, anything new
+		esac
+	done
+}
+rec_align() {	# the kernel's count of unaligned accesses it fixed up (qemu faults on them instead)
+	if [ -r "$ALIGN" ]; then sed "s/^/alignment $1: /" "$ALIGN" | tr -s '\t' ' '; else echo "alignment $1: -"; fi
+}
+rec_end() {	# EXIT trap: e72rt's exit status and the counters after it, on the card
+	trap '' TERM HUP	# a shutdown's SIGTERM: e72rt ends on its own one, wait for that
+	if [ -n "$rt" ]; then
+		wait $rt
+		st=$?
+		end="uptime $(cut -d' ' -f1 "$UPTIME") s, e72rt exit status $st"
+	else
+		st="not started" end="e72rt not started ($(cat "$RUN/state"))"
+	fi
+	{ echo "end: $end"; rec_align end; } >> "$REC_DIR/meta.txt"
+	[ -n "$rt" ] && cp "$RUN/e72rt.log" "$REC_DIR/"
+	sync
+	echo "$st" > "$RUN/rec.end"	# for e72-rec-stop.sh
+	log "recording $REC_DIR closed (e72rt exit status: $st)"
+}
+
 mount -t debugfs debugfs "$DBG" 2>/dev/null
 grep -q '^e72mem ' /proc/modules || insmod "$CELL/e72mem.ko" || { state unavailable "insmod e72mem.ko failed"; exit 0; }
 mkdir -p "$IMG"
 for f in 10480000 17d50000 17fe0000 17b60000 100db000; do
 	cat "$DBG/e72mem/$f" > "$IMG/$f.bin" || { state unavailable "image $f unreadable"; exit 0; }
 done
+case "$REC" in
+1|on|ON) rec_start && DBG_ENV="${DBG_ENV}E5RT_REC=$REC_DIR/rec.e72rr " ;;
+""|0|off|OFF) ;;
+*) log "E5RT_REC=$REC ignored: E5RT_REC=1 records into $CELL/rec/" ;;
+esac
 # e72mem stays loaded (the runtime reads the uplink puts back through it)
 grep -q '^rapuyama_sim ' /proc/modules || insmod "$CELL/rapuyama_sim.ko" || { state unavailable "insmod rapuyama_sim.ko failed"; exit 0; }
 while [ "$(up)" -lt 60 ]; do $SLEEP 2; done
 ip link set phonet0 up
 
-# debug (e72-linux): E:\linux\cell\debug.env with E5RT_*=value lines (e.g. E5RT_TX_DUMP=1) turns the
-# runtime's own traces on for this boot: no E5RT_QUIET, bigger log
-QUIET=E5RT_QUIET=1 DBG_ENV=
-if [ -r "$CELL/debug.env" ]; then
-	DBG_ENV=$(tr -d '\r' < "$CELL/debug.env" | grep -E '^E5RT_[A-Z0-9_]+=[^ ]*$' | tr '\n' ' ')
-	QUIET= LOG_MAX=4194304 LOG_KEEP=1048576
-	log "debug env: $DBG_ENV"
-fi
 # own session (CPU autogroup) + nice -10, like the E5 (DSP answers within its 1 s budget at boot)
 cp "$CELL/e72rt" "$RUN/e72rt" && chmod 700 "$RUN/e72rt"	# run from tmpfs: vfat exec bits depend on the mount options
 setsid nice -n -10 env -i PATH="$PATH" $QUIET $DBG_ENV E5RT_IMEI_FILE="$RUN/imei" \
@@ -80,6 +159,7 @@ setsid nice -n -10 env -i PATH="$PATH" $QUIET $DBG_ENV E5RT_IMEI_FILE="$RUN/imei
 rt=$!
 echo $rt > "$RUN/e72rt.pid"
 log "modem runtime started (pid $rt, uptime $(up) s)"
+[ -n "$REC_DIR" ] && echo "start: uptime $(cut -d' ' -f1 "$UPTIME") s, e72rt pid $rt" >> "$REC_DIR/meta.txt"
 
 # log cap + death watch for the whole boot
 (
