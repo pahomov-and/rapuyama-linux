@@ -339,6 +339,55 @@ static void RadioOff(){
 }
 #endif
 
+#ifdef RB_E72
+// The PCM buffers the DSP gave Symbian at its boot (message 0x30 -> 0x31, once per boot; a second 0x30
+// faults the DSP), kept by aamdaifdriver.ldd in its DMdaifDevice: +52 = 1 (done), +56 -> a table of
+// {size, DSP address, 0}. Found once in the physical RAM by the device's vtable (rom 081.003:
+// 0x802dff50), checked by the table (sizes and addresses inside the DSP buffer window), and written to
+// E:\linux\e72-audio for the sound tools (dsppcm), which fall back to the values found on one phone. The
+// table sits in the object's page or the next one, at the page offset of its virtual address.
+_LIT(KAudioFile, "E:\\linux\\e72-audio");
+const TUint32 KMdaifVtbl=0x802dff50u;
+static TBool RingEntryOk(const TUint32* aE){
+	return aE[0]>=0x1000 && aE[0]<=0x20000 && aE[1]>=0x140000 && aE[1]+aE[0]<=0x1ff000 && !(aE[1]&3) && aE[2]==0;
+}
+static void AudioRingFile(RRunBlob& aDev){
+	if(Exists(KAudioFile)){return;}
+	const TUint32 KStep=0x8000, KRead=KStep+0x2000;	// overlapping reads: an object near the end has its table
+	TUint8* buf=(TUint8*)User::Alloc(KRead);
+	if(!buf){return;}
+	TUint32 found=0, tab[12];
+	TUint32 t0=User::NTickCount();
+	for(TUint32 pa=0x10000000u; pa+KRead<=0x17ff0000u && !found; pa+=KStep){
+		TPtr8 b(buf, 0, KRead);
+		if(aDev.ReadPhys(pa, b)!=KErrNone || b.Length()!=(TInt)KRead){continue;}
+		const TUint32* w=(const TUint32*)buf;
+		for(TUint32 i=0; i<KStep/4 && !found; ++i){
+			if(w[i]!=KMdaifVtbl || w[i+13]!=1){continue;}
+			TUint32 obj=pa+4*i, vt=w[i+14];
+			for(TUint32 pg=0; pg<2 && !found; ++pg){
+				TUint32 tpa=((obj&~0xfffu)+pg*0x1000)|(vt&0xfff);
+				if(tpa<pa || tpa+48>pa+KRead){continue;}
+				const TUint32* t=(const TUint32*)(buf+(tpa-pa));
+				if(RingEntryOk(t) && RingEntryOk(t+3) && RingEntryOk(t+6) && RingEntryOk(t+9)){
+					for(TInt k=0; k<12; ++k){tab[k]=t[k];}
+					found=obj;
+				}
+			}
+		}
+	}
+	User::Free(buf);
+	Lf(_L8("audio: MDAIF device %08x (%d ms)\n"), found, (TInt)(User::NTickCount()-t0));
+	if(!found){return;}
+	TBuf8<320> f;
+	f.Format(_L8("# the DSP's PCM buffers from Symbian's MDAIF table (DMdaifDevice at phys %08x), by LinuxE72\n"), found);
+	for(TInt k=0; k<4; ++k){f.AppendFormat(_L8("buffer%d=0x%x 0x%x\n"), k, tab[3*k+1], tab[3*k]);}
+	Lf(_L8("audio: %S"), &f);
+	gFs.MkDirAll(KWlanDir);
+	Lf(_L8("audio: write=%d\n"), WriteFile(KAudioFile, f, KNullDesC8));
+}
+#endif
+
 static void WlanMacFile(){
 	RTimer timer;
 	TUint8* buf=(TUint8*)User::Alloc(1024);
@@ -845,6 +894,7 @@ GLDEF_C TInt E32Main(){
 	Lf(_L8("handoff symbian tick=%u ms\n"), User::NTickCount());
 #endif
 #ifdef RB_E72
+	AudioRingFile(dev);   // once per card: the DSP's PCM buffers for the sound tools
 	RadioOff();   // the modem idle at the handoff, whatever Symbian's profile (see RadioOff)
 #endif
 #ifdef RB_E72
