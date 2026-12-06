@@ -32,6 +32,11 @@ static uint32_t last_pc,access_count;
 static void timer_report(void);
 static void sim_event(uint8_t kind,uint32_t value,uint32_t len);
 static uint32_t word(uint32_t address);
+/* e72-linux: serve iterations left in which the firmware counts as talking to the card: set by every
+   access through the SIM MMIO trap, counted down by isi_sim_service. Context +0x30 (1 in 99.9 % of the
+   iterations of rec/003) and IRQ b4 (82 %) do not tell a card exchange from idle */
+#define SIM_IO_ITERATIONS	64
+static unsigned int sim_io_recent;
 void isi_sim_report(void){
 	timer_report();
 	fprintf(stderr,"SIM MMIO last: pc=%08x offset=%02x size=%u write=%u value=%08x count=%u\n",last_pc,last_access.offset,last_access.size,last_access.write,last_access.value,access_count);
@@ -154,7 +159,10 @@ static void transaction_complete(uint32_t transaction,uint32_t event,uint32_t un
 
 int isi_sim_embedded(void){return embedded_mode;}
 int isi_sim_fd(void){return device>=0 ? device : -1;}
-unsigned int isi_sim_timeout(void){unsigned int wait=timer_wait();return wait<2 ? wait : 2;}
+unsigned int isi_sim_timeout(void){
+	unsigned int wait=timer_wait(),limit=device>=0 && sim_io_recent ? 1 : 2;	/* e72-linux: 1 ms while the card talks */
+	return wait<limit ? wait : limit;
+}
 int isi_sim_open(const char *path,int embedded){
 	embedded_mode=embedded;
 	if(!path){
@@ -180,6 +188,7 @@ int isi_sim_map(void){
 
 /* e72-linux: site = the recorder's call site; pc = the firmware instruction for RR_S_SIM_TRAP */
 static int reg_io(unsigned int site,uint32_t pc,struct isi_sim_reg *request){
+	if(site==RR_S_SIM_TRAP){sim_io_recent=SIM_IO_ITERATIONS;}
 	if(device>=0){return site==RR_S_SIM_TRAP ? e72rr_sim_mmio(device,pc,request) : e72rr_ioctl(site,device,ISI_SIM_REG,request);}
 	if(request->offset>=48 || request->size>4 || !request->size){errno=EINVAL;return -1;}
 	if(request->write){
@@ -467,6 +476,8 @@ void isi_sim_attach(void){
 	fprintf(stderr,"SIM backend attached: context=%08x state=%u ready=%u\n",embedded_context,word(embedded_context+0x30),word(embedded_context+0x78));
 }
 
+#define SIM_RX_PASSES	8	/* passes per call: 8 portions = 128 bytes, more than one card reply */
+static int sim_dispatch(void);
 void isi_sim_service(void){
 	if(watchdog_reported==1){fprintf(stderr,"PMIC watchdog feed delegated to Linux\n");watchdog_reported=2;}
 	if(owned_writes && !owned_reported){fprintf(stderr,"PMIC light/vibra writes left to Linux\n");owned_reported=1;}
@@ -477,13 +488,13 @@ void isi_sim_service(void){
 	   this poll in the middle of a 45-byte reply made its handler power the card down after 20 bytes;
 	   on the phone the UART interrupts would have completed the transfer first */
 	if(device<0 || word(embedded_context+0x30)!=1){gazoo_service();}
-	uint32_t pending=0;
 	if(device>=0){
-		ssize_t count=e72rr_read(RR_S_SIM_READ,device,&pending,4);
-		if(count<0 && errno!=EAGAIN && errno!=EINTR){fatal("embedded IRQ read");}
-		if(count>=0 && count!=4){fatal("embedded IRQ size");}
-		if(word(embedded_context+0x30)==1 && rx_batch_ready(embedded_context)){pending|=1U<<3;}
-	}else{pending=peer.pending;peer.pending=0;}
+		if(sim_io_recent){sim_io_recent--;}
+		/* e72-linux: as long as a portion follows a portion (the card keeps sending), take it now */
+		for(unsigned int n=0;n<SIM_RX_PASSES && sim_dispatch();n++){}
+		return;
+	}
+	uint32_t pending=peer.pending;peer.pending=0;
 	for(unsigned int i=0;i<6;i++){
 		if((pending&enabled&(1U<<i)) && handlers[i]){
 			sim_event(5,i,pending);
@@ -491,6 +502,37 @@ void isi_sim_service(void){
 			if(enabled&(1U<<i)){irq_site(RR_S_IRQ_REENABLE,0xb1+i,1);}
 		}
 	}
+}
+/* e72-linux: the RX FIFO of the SIM controller holds 32 bytes; the card (at the speed Symbian
+   negotiated) sends about 10 per ms. The firmware takes a portion (context +0x50, 16) per RX handler
+   call, and here that call came once per serve iteration: a 16-byte portion through the MMIO trap plus
+   the rest of the iteration and the poll wake-up took ~3 ms, the FIFO overflowed and the AUTHENTICATE
+   reply reached the network corrupted (RES -> Authentication and Ciphering Reject; CK/IK written to the
+   card's EF_KeysPS). Flight recordings rec/001, rec/003. Now the portions are also taken after every
+   firmware schedule() (isi_sim_rx_service, only while the firmware talks to the card: sim_io_recent)
+   and back to back while the FIFO holds one; the serve poll waits at most 1 ms in that time.
+   One pass: the latched IRQ lines first (read), then the RX level; the RX handler only runs for a
+   latched b4 or a full portion, never for a FIFO that holds less (it reads the portion blindly).
+   1 while a card transaction runs and another full portion may be waiting. */
+static int sim_dispatch(void){
+	uint32_t pending=0;
+	ssize_t count=e72rr_read(RR_S_SIM_READ,device,&pending,4);
+	if(count<0 && errno!=EAGAIN && errno!=EINTR){fatal("embedded IRQ read");}
+	if(count>=0 && count!=4){fatal("embedded IRQ size");}
+	int rx=word(embedded_context+0x30)==1 && rx_batch_ready(embedded_context);
+	if(rx){pending|=1U<<3;}
+	for(unsigned int i=0;i<6;i++){
+		if((pending&enabled&(1U<<i)) && handlers[i]){
+			sim_event(5,i,pending);
+			fw_enter0(handlers[i]);
+			if(enabled&(1U<<i)){irq_site(RR_S_IRQ_REENABLE,0xb1+i,1);}
+		}
+	}
+	return rx && word(embedded_context+0x30)==1;
+}
+void isi_sim_rx_service(void){
+	if(!sim_io_recent || !embedded_mode || device<0 || word(embedded_context+0x30)!=1){return;}
+	for(unsigned int n=0;n<SIM_RX_PASSES && sim_dispatch();n++){}
 }
 /* e72-linux: the replay's checkpoint CRC (e72rr.h): HAL timers, IRQ handlers and mask */
 uint32_t isi_sim_checkpoint(uint32_t crc){

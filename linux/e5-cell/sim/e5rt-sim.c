@@ -1060,7 +1060,11 @@ static void *allocate(unsigned size) { return (void *)(uintptr_t)fw_enter1(FW_AL
 static void send(void *p) { fw_enter1(FW_SEND, (uintptr_t)p); }
 static unsigned char *receive(void) { return (unsigned char *)(uintptr_t)fw_enter0(FW_RECEIVE); }
 static void release(void *p) { fw_enter1(FW_RELEASE, (uintptr_t)p); }
-static void schedule(void) { fw_enter0(FW_SCHEDULE); }
+static void schedule(void)
+{
+	fw_enter0(FW_SCHEDULE);
+	isi_sim_rx_service();	/* e72-linux: SIM RX FIFO portions between firmware runs (sim_runtime.c sim_dispatch) */
+}
 static void mdi_rx_irq(void) { fw_enter0(FW_MDI_RX_IRQ); }
 
 /* upstream dsp_selftest: 100 synthetic DSP->AP messages through the rx ring */

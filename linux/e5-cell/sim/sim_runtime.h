@@ -13,6 +13,7 @@ int isi_sim_fd(void);
 unsigned int isi_sim_timeout(void);
 void isi_sim_attach(void);
 void isi_sim_service(void);
+void isi_sim_rx_service(void);	/* e72-linux: RX FIFO portions during a card transaction (after schedule) */
 int isi_sim_backend_selftest(void);
 int isi_sim_map(void);
 int isi_sim_fault(siginfo_t *info,void *context);
