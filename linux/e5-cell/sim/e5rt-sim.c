@@ -27,6 +27,7 @@
 #include <signal.h>
 #include <ucontext.h>
 #include <stdint.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -899,10 +900,22 @@ static void ul_tb_put(int fd, const uint8_t *payload, uint32_t size)
  * firmware virtual address in DATA / DSP_BUF). */
 static int tx_dump;
 static unsigned tx_dumped, tx_ptrs;
+/* E5RT_DUMP_RES=<hex> (e72-linux): TX/RX dumps only for that DSP resource (e.g. fd = GPRS), with a
+ * larger line budget; -1 = all */
+static int dump_res = -2;
+static int dump_res_get(void)
+{
+	if (dump_res == -2) {
+		const char *e = getenv("E5RT_DUMP_RES");
+		dump_res = e ? (int)strtol(e, NULL, 16) : -1;
+	}
+	return dump_res;
+}
 static void tx_scan(const uint8_t *b, uint32_t size)
 {
 	uint32_t ms = (uint32_t)monotonic_ms();
-	if (size > 10 && b[7] != 0x3b && tx_dumped < 1500) {
+	if (size > 10 && b[7] != 0x3b && (dump_res_get() < 0 || b[3] == dump_res_get()) &&
+	    tx_dumped < (dump_res_get() < 0 ? 1500u : 20000u)) {
 		tx_dumped++;
 		printf("txfull %u %u:", ms, size);
 		for (uint32_t i = 0; i < size && i < 1024; i++)
@@ -1294,8 +1307,9 @@ static int mdi_pump(void)
 			if (rx_dump < 0)
 				rx_dump = getenv("E5RT_RX_DUMP") != NULL;
 			uint32_t off = d[3] - 0x140000u, len = (uint32_t)__builtin_bswap16(d[1] & 0xffff) + 10;
-			if (rx_dump && rx_dumped < 4000 && ((d[2] >> 24) & 0x1e) == 0x16 && off < 0x80000u &&
-			    len <= 0x80000u - off) {
+			if (rx_dump && rx_dumped < (dump_res_get() < 0 ? 4000u : 20000u) && ((d[2] >> 24) & 0x1e) == 0x16 &&
+			    off < 0x80000u && len <= 0x80000u - off && len > 8 &&
+			    (dump_res_get() < 0 || ((const uint8_t *)(uintptr_t)(DSP_BUF + off))[7] == dump_res_get())) {
 				const uint8_t *pl = (const uint8_t *)(uintptr_t)(DSP_BUF + off);
 				rx_dumped++;
 				printf("rxfull %u %u:", (uint32_t)monotonic_ms(), len);
@@ -1588,6 +1602,13 @@ static int serve(unsigned seconds)
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);	/* e72-linux: a log file keeps the last lines before a fault */
+	if (getenv("E5RT_FIFO")) {	/* e72-linux: GSM/GPRS answers the DSP every 20 ms block */
+		struct sched_param sp = {.sched_priority = atoi(getenv("E5RT_FIFO"))};
+		if (sp.sched_priority < 1 || sp.sched_priority > 50 || sched_setscheduler(0, SCHED_FIFO, &sp))
+			fprintf(stderr, "E5RT_FIFO: %s\n", strerror(errno));
+		else
+			fprintf(stderr, "SCHED_FIFO priority %d\n", sp.sched_priority);
+	}
 	int link = argc >= 4 && !strcmp(argv[2], "--mdi");
 	quiet = getenv("E5RT_QUIET") != NULL;
 	if (getenv("E5RT_NO_UL_PUT"))
