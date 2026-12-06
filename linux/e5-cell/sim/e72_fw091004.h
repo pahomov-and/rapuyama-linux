@@ -50,6 +50,7 @@
 #define E72_SCHED		0xc6836204u	/* C E5 c6835c3c */
 #define E72_TCB			0xc68362f0u	/* I sched+0xec: 48 x 0x14, +8 = saved SP (isasw-e72-map.md) */
 #define E72_PREEMPT		0xc63c1a0au	/* I preemption entry from an interrupt: irq off, schedule, return (rec/013) */
+#define E72_SYM_IRQ_EXIT	0x8009d3e8u	/* Symbian ROM 081.003: return of the modem interrupt wrapper's blx to the preemption entry */
 #define E72_IN_IRQ		0xc6835e3cu	/* I byte: 1 while an interrupt handler runs; schedule's first call c63bf2f8 asserts on it (os_rap.c:1400, rec/016) */
 #define E72_HOST_QUEUE		0xc6836e00u	/* I E5 c6836838 (queue array c6836820 + 0x2f * 0x20) */
 #define E72_TASK26_ENTRY	0xc63cf939u	/* C E5 c63ca065 */

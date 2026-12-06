@@ -1531,8 +1531,13 @@ static int rp_init(int *argcp, char ***argvp)
 		return 2;
 	}
 	if (text_crc != e72rr_crc32(0, __executable_start, etext - __executable_start) || text_size != (uint32_t)(etext - __executable_start)) {
-		fprintf(stderr, "e72rr: %s was recorded by another e72rt build (text crc %08x), refusing\n", rp_path, text_crc);
-		return 2;
+		/* E72RR_FOREIGN_TEXT=1: replay anyway (a fixed runtime on an old recording: it follows the
+		   recorded inputs until its behaviour changes, then reports the divergence) */
+		if (!getenv("E72RR_FOREIGN_TEXT") || strcmp(getenv("E72RR_FOREIGN_TEXT"), "1")) {
+			fprintf(stderr, "e72rr: %s was recorded by another e72rt build (text crc %08x), refusing\n", rp_path, text_crc);
+			return 2;
+		}
+		fprintf(stderr, "e72rr: %s was recorded by another e72rt build (text crc %08x): replaying anyway (E72RR_FOREIGN_TEXT=1)\n", rp_path, text_crc);
 	}
 	if (bad)
 		return 2;

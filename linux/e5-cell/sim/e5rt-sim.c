@@ -139,6 +139,38 @@ __attribute__((used, noreturn)) void fw_entry_overflow(void)
  * (phone ~cf000000, qemu ~407ff000; the scheduler stores the idle sp at c68366a4) nor what its
  * registers held: outermost call on FW_ENTRY_STACK, every call with r4-r12 = 0, NZCV clear and
  * lr = fw_entry_return. */
+#if FW_E72
+/* e72-linux: the exit of Symbian's modem interrupt wrapper (ROM 081.003, 8009d390..8009d46c) for a task
+ * the snapshot caught preempted (main(): its E72_PREEMPT return pops into this instead of 8009d3e8).
+ * The wrapper copied the 21-word IRQ stack frame onto the task (mode 0x1b) stack, pushed the SVC lr/sp/
+ * cpsr and the task's lr, and called the preemption entry; its exit copies the frame back and returns
+ * from the exception: pop {r0-r12}; skip one; ldm {r0-r3, r12, pc}^ with cpsr = the saved SPSR. Here,
+ * at entry sp = the frame F (words; W = the IRQ stack frame, W0 = SPSR, W1..13 = r0..r12 of the
+ * handler's push, W14 skipped, W15..20 = the task's r0-r3, r12, pc):
+ *   F[0] = the task's lr, F[1..3] = SVC lr, sp, cpsr (dropped), F[4..13] = W11..W20, F[14..24] = W0..W10
+ * so r4..r9 = F[19..24], r10 = F[4], r11 = F[5], r0..r3 = F[8..11], r12 = F[12], pc = F[13], flags and
+ * the Thumb bit from F[14]; the task's sp = F + 25 words. Checked on rec/013: pc c6660490 (ARM, the
+ * bx lr of c6660484), cpsr 6000001b, lr c63ddd63.
+ * Only the condition flags are restored (user mode); the mode is the task mode the runtime runs in. */
+__asm__(".text\n.balign 4\n.arm\n.global symbian_irq_exit\n.type symbian_irq_exit,%function\nsymbian_irq_exit:\n"
+	"mov ip, sp\n"
+	"ldr lr, [ip]\n"			/* F[0] */
+	"ldr r0, [ip, #56]\n"			/* F[14] = SPSR */
+	"ldr r1, [ip, #52]\n"			/* F[13] = pc */
+	"tst r0, #0x20\n"
+	"orrne r1, r1, #1\n"			/* Thumb */
+	"str r1, [ip, #52]\n"
+	"add r2, ip, #76\n"
+	"ldm r2, {r4-r9}\n"			/* F[19..24] */
+	"ldr r10, [ip, #16]\n"			/* F[4] */
+	"ldr r11, [ip, #20]\n"			/* F[5] */
+	"msr APSR_nzcvq, r0\n"			/* flags; nothing below sets them */
+	"add sp, ip, #100\n"			/* F + 25 words */
+	"add ip, ip, #32\n"
+	"ldm ip, {r0, r1, r2, r3, ip, pc}\n"	/* F[8..13]: r0-r3, r12, pc (interworking) */
+	".size symbian_irq_exit, .-symbian_irq_exit\n");
+void symbian_irq_exit(void);
+#endif
 __asm__(".text\n.balign 4\n.arm\n.global fw_entry\n.type fw_entry,%function\nfw_entry:\n"
 	"ldr r12, =fw_entry_ctl\n"
 	"str lr, [r12, #4]\n"		/* park the C lr: the second scratch register */
@@ -2173,8 +2205,10 @@ static int e5rt_main(int argc, char **argv)
 	/* e72-linux: a task an interrupt preempted under Symbian at the moment of the snapshot. Its saved
 	 * stack goes switch -> schedule -> E72_PREEMPT (c63c1a0a, the preemption entry), and that returns
 	 * into Symbian's interrupt exit code, which is not here: the first time the task runs, it jumps
-	 * there (rec/013: task 04, return 8009d3e8, SIGSEGV 9 s after radio on). Every other snapshot
-	 * (rec/001..012, 014) had none. Refuse the snapshot: only a reboot takes a new one. */
+	 * there (rec/013: task 04, rec/017: task 09; return 8009d3e8, SIGSEGV when the task first runs).
+	 * When the frame is the one of Symbian's modem interrupt wrapper (ROM 8009d390..8009d46c, see
+	 * symbian_irq_exit), the return goes to symbian_irq_exit instead, which resumes the interrupted
+	 * task code as that wrapper's exit would. Anything else: refuse the snapshot (reboot). */
 	{
 		unsigned bad = 0;
 		for (unsigned t = 0; t < 48; t++) {
@@ -2187,9 +2221,17 @@ static int e5rt_main(int argc, char **argv)
 					continue;
 				uint32_t ret = w[k + 2];	/* pop {r4, pc} of E72_PREEMPT */
 				int fw = ret >= 0xc6300000u && ret < E72_CODE_END;
+				const uint32_t *f = w + k + 3;	/* the wrapper's frame, see symbian_irq_exit */
+				uint32_t ipc = f[13], spsr = f[14];
+				int wrapper = ret == E72_SYM_IRQ_EXIT && (uint32_t)(uintptr_t)(f + 25) <= DATA + DATA_SIZE &&
+					      (spsr & 0x1f) == 0x1b && ipc >= 0xc6300000u && ipc < E72_CODE_END;
 				fprintf(stderr, "snapshot: task %02x was preempted by an interrupt (sp %08x), it resumes at %08x%s\n",
-					t, sp, ret, fw ? "" : " outside the firmware (Symbian interrupt exit)");
-				if (!fw)
+					t, sp, ret, fw ? "" : wrapper ? " (Symbian interrupt exit: emulated)" : " outside the firmware (Symbian interrupt exit)");
+				if (wrapper) {
+					fprintf(stderr, "snapshot: task %02x interrupted at pc %08x%s cpsr %08x lr %08x sp %08x\n", t, ipc,
+						spsr & 0x20 ? " (Thumb)" : "", spsr, f[0], (uint32_t)(uintptr_t)(f + 25));
+					((uint32_t *)(uintptr_t)sp)[k + 2] = (uint32_t)(uintptr_t)symbian_irq_exit;
+				} else if (!fw)
 					bad++;
 				break;
 			}
