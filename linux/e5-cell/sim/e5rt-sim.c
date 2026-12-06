@@ -358,6 +358,156 @@ static void dl_tb_line(const uint8_t *h, uint32_t ms)
 		return;
 	}
 }
+
+/* E5RT_PROBES=<file> (e72-linux): function-entry probes, from tools/isasw/probes.py. Each line:
+ * <va> <n> <16 hex bytes> <relocs l:off:literal,b:off:target|-> <module>. The entry's n (12 or 14)
+ * bytes are moved into a Thumb trampoline after the firmware code (pc loads turned into loads of
+ * the trampoline's own literals, bl re-encoded) and replaced by a register-preserving jump to an ARM
+ * stub: push {r0-r3,r12,lr}; probe_c(id, regs); pop; continue in the trampoline. Records (time,
+ * function, r0-r3, lr) go into a ring, printed by the serve loop while the message trace is armed. */
+#define PROBE_MAX 512
+#define PROBE_PAGE 0xc66c0000u	/* free, within bl range of all firmware code */
+#define PROBE_SLOT 128u
+static struct { uint32_t va, hits, logged, tramp; char mod[24]; } probes[PROBE_MAX];
+static unsigned probe_n;
+static struct { uint32_t ms, id, r[4], lr; } probe_ring[4096];
+static volatile unsigned probe_head, probe_tail, probe_dropped;
+static unsigned probe_printed;
+__attribute__((used)) uint32_t probe_c(uint32_t id, const uint32_t *regs)
+{
+	if (id < probe_n) {
+		probes[id].hits++;
+		if (msg_armed && probes[id].logged < 300 && probe_head - probe_tail < 4096) {
+			probes[id].logged++;
+			typeof(probe_ring[0]) *r = &probe_ring[probe_head % 4096];
+			r->ms = (uint32_t)monotonic_ms();
+			r->id = id;
+			r->r[0] = regs[0]; r->r[1] = regs[1]; r->r[2] = regs[2]; r->r[3] = regs[3];
+			r->lr = regs[5];
+			probe_head++;
+		} else if (msg_armed && probes[id].logged < 300)
+			probe_dropped++;
+		return probes[id].tramp | 1;
+	}
+	return 0;
+}
+static void probe_flush(void)
+{
+	while (probe_tail != probe_head) {
+		typeof(probe_ring[0]) *r = &probe_ring[probe_tail++ % 4096];
+		if (probe_printed++ >= 40000)
+			continue;
+		printf("probe %u %08x %s r0=%08x r1=%08x r2=%08x r3=%08x lr=%08x\n", r->ms, probes[r->id].va,
+		       probes[r->id].mod, r->r[0], r->r[1], r->r[2], r->r[3], r->lr);
+	}
+}
+static void probe_counts(void)
+{
+	static uint32_t last[PROBE_MAX];
+	printf("probecounts:");
+	for (unsigned i = 0; i < probe_n; i++)
+		if (probes[i].hits != last[i]) {
+			printf(" %08x+%u", probes[i].va, probes[i].hits - last[i]);
+			last[i] = probes[i].hits;
+		}
+	printf("\n");
+}
+static uint16_t probe_bl_hi(int32_t off) { return 0xf000 | ((off >> 12) & 0x7ff); }
+static uint16_t probe_bl_lo(int32_t off) { return 0xf800 | ((off >> 1) & 0x7ff); }
+static void probes_install(const char *path)
+{
+	FILE *f = fopen(path, "r");
+	if (!f) {
+		perror(path);
+		return;
+	}
+	uint8_t *page = mmap((void *)(uintptr_t)PROBE_PAGE, PROBE_MAX * PROBE_SLOT, PROT_READ | PROT_WRITE | PROT_EXEC,
+			     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	if (page == MAP_FAILED) {
+		perror("probe page");
+		fclose(f);
+		return;
+	}
+	char line[256];
+	unsigned skipped = 0;
+	while (fgets(line, sizeof(line), f) && probe_n < PROBE_MAX) {
+		uint32_t va, n;
+		char hex[40], rel[64], mod[24];
+		if (line[0] == '#' || sscanf(line, "%x %u %39s %63s %23s", &va, &n, hex, rel, mod) != 5)
+			continue;
+		uint8_t want[16];
+		for (unsigned i = 0; i < 16; i++)
+			sscanf(hex + 2 * i, "%2hhx", &want[i]);
+		if ((n != 12 && n != 14) || va < CODE || va + 16 > CODE + CODE_SIZE || memcmp((void *)(uintptr_t)va, want, n)) {
+			skipped++;
+			continue;
+		}
+		unsigned id = probe_n;
+		uint8_t *slot = page + id * PROBE_SLOT;
+		uint32_t stub = (uint32_t)(uintptr_t)slot;
+		/* ARM stub */
+		uint32_t *a = (uint32_t *)slot;
+		a[0] = 0xe92d500f;	/* push {r0-r3, r12, lr} */
+		a[1] = 0xe59f001c;	/* ldr r0, [pc, #28] = id */
+		a[2] = 0xe1a0100d;	/* mov r1, sp */
+		a[3] = 0xe59fc018;	/* ldr r12, [pc, #24] = probe_c */
+		a[4] = 0xe12fff3c;	/* blx r12 */
+		a[5] = 0xe1a0c000;	/* mov r12, r0 */
+		a[6] = 0xe8bd000f;	/* pop {r0-r3} */
+		a[7] = 0xe28dd004;	/* add sp, sp, #4 */
+		a[8] = 0xe49de004;	/* pop {lr} */
+		a[9] = 0xe12fff1c;	/* bx r12 */
+		a[10] = id;
+		a[11] = (uint32_t)(uintptr_t)probe_c;
+		/* Thumb trampoline: the moved instructions, then back to va + n */
+		uint8_t *t = slot + 48;
+		memcpy(t, (void *)(uintptr_t)va, n);
+		uint32_t lit = (uint32_t)(uintptr_t)t + n + 16;	/* literals after the jump back */
+		lit = (lit + 3) & ~3u;
+		unsigned nlit = 0;
+		int bad = 0;
+		for (char *r = rel; *r && *r != '-';) {
+			char kind;
+			uint32_t off, val;
+			if (sscanf(r, "%c:%x:%x", &kind, &off, &val) != 3) { bad = 1; break; }
+			uint32_t at = (uint32_t)(uintptr_t)t + off;
+			if (kind == 'l') {
+				uint16_t ins = *(uint16_t *)(uintptr_t)at;
+				uint32_t slotlit = lit + 4 * nlit++;
+				memcpy((void *)(uintptr_t)slotlit, &val, 4);
+				uint32_t base = (at + 4) & ~3u;
+				uint32_t imm = (slotlit - base) / 4;
+				if (slotlit < base || imm > 255) { bad = 1; break; }
+				*(uint16_t *)(uintptr_t)at = (uint16_t)((ins & 0xff00) | imm);
+			} else if (kind == 'b') {
+				int32_t d = (int32_t)(val - (at + 4));
+				if (d < -0x400000 || d >= 0x400000) { bad = 1; break; }
+				*(uint16_t *)(uintptr_t)at = probe_bl_hi(d);
+				*(uint16_t *)(uintptr_t)(at + 2) = probe_bl_lo(d);
+			} else { bad = 1; break; }
+			char *c = strchr(r, ',');
+			if (!c)
+				break;
+			r = c + 1;
+		}
+		if (bad) {
+			skipped++;
+			continue;
+		}
+		isi_thumb_redirect(t + n, (va + n) | 1);
+		__builtin___clear_cache((char *)slot, (char *)slot + PROBE_SLOT);
+		probes[id].va = va;
+		probes[id].tramp = (uint32_t)(uintptr_t)t;
+		snprintf(probes[id].mod, sizeof(probes[id].mod), "%s", mod);
+		probe_n++;
+		unsigned used = isi_thumb_redirect((void *)(uintptr_t)va, stub);
+		if (used != n)
+			fprintf(stderr, "probe %08x: redirect used %u bytes, moved %u\n", va, used, n);
+		__builtin___clear_cache((char *)(uintptr_t)va, (char *)(uintptr_t)va + 16);
+	}
+	fclose(f);
+	fprintf(stderr, "probes installed: %u (skipped %u)\n", probe_n, skipped);
+}
 static void msg_trace_flush(void)
 {
 	while (msgs_tail != msgs_head) {
@@ -1582,6 +1732,7 @@ static int serve(unsigned seconds)
 		alarm(0);
 		if (msg_trace)
 			msg_trace_flush();
+		probe_flush();	/* the probe ring is only filled while the message trace is armed */
 		if (periph_watch)
 			periph_check(msg_armed);
 		if (hs_trace)
@@ -1620,6 +1771,8 @@ static int serve(unsigned seconds)
 				}
 				printf("\n");
 				isi_os_timer_dump();
+				if (probe_n)
+					probe_counts();
 			}
 			lat61_max = wake_rx_max = rx_gap_max = 0;
 		}
@@ -1732,6 +1885,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	patches();
+	if (getenv("E5RT_PROBES"))
+		probes_install(getenv("E5RT_PROBES"));
 	if (getenv("E5RT_MSG_TRACE") && (link || !strcmp(getenv("E5RT_MSG_TRACE"), "all"))) {
 		msg_trace_install();
 		if (!strcmp(getenv("E5RT_MSG_TRACE"), "all")) {	/* offline check: armed at once, printed at exit */
