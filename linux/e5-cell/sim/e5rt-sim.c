@@ -945,7 +945,13 @@ static void patches(void)
 {
 	static const uint32_t bx_lr[] = {
 		FW(0xc63d83cc, E72_CRIT_EXIT), FW(0xc63d83da, E72_CRIT_ENTER),		/* critical section enter/exit: INTC writes */
+#ifndef E72_FW091004
 		FW(0xc63b9d16, E72_C6033340_HELPER),			/* c6033340 timer helper */
+#endif
+		/* e72-linux: not on the E72. As bx lr it froze the firmware's 32 kHz sum at the Symbian value, so
+		   the ms clock c63c19c8 stood still: the GPRS MAC timer list of task 6 re-armed T3192 (OS id 0x47)
+		   every 540 ms for ever and the phone never went back to packet idle after a downlink TBF.
+		   sim_runtime.c counter() goes on from the Symbian count (E72_CLK32_LAST) */
 		FW(0xc6658dcc, E72_DSP_INVALIDATE),			/* veneer */
 		FW(0xc63ec10c, E72_HOST_SVC_58), FW(0xc63ec13e, E72_HOST_SVC_5C), FW(0xc63ec17c, E72_HOST_SVC_60), FW(0xc63ec1ba, E72_HOST_SVC_64), FW(0xc63ec1f8, E72_HOST_SVC_68),
 	};

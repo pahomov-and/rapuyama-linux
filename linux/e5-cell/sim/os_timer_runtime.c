@@ -42,7 +42,7 @@
 #define DSP_WATCHDOG_TASK 34u
 #define TEST_ID 29u
 #define ENERGY_ID 183u
-#define BX_LR_CALLBACK FW(0xc63b9d17u, (E72_C6033340_HELPER|1u))	/* the c6033340 helper, patched to bx lr */
+#define BX_LR_CALLBACK FW(0xc63b9d17u, (E72_C6033340_HELPER|1u))	/* the c6033340 helper (bx lr on the E5; live on the E72, only armed and removed here, never fired) */
 
 struct os_timer{uint64_t deadline,serial;uint32_t callback,arg;int active;};
 static struct os_timer timers[POOL];

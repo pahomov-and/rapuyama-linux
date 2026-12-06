@@ -55,10 +55,26 @@ static uint64_t now_us(unsigned int site){
 }
 
 static uint64_t clock_epoch;
+#ifdef E72_FW091004
+/* e72-linux: the state of the c6033340 helper E72_C6033340_HELPER (literal c63bf694): +0 the last
+   32 kHz count it read from c6033350, +0x10/+0x14 the 64-bit sum that c63bf5ee turns into 5 ms ticks
+   (the ms clock c63c19c8, 143 callers, e.g. the GPRS MAC timer list of task 6) */
+#define E72_CLK32_LAST	0xc6832d88u
+#endif
 static uint32_t clock_base;
 
 static void counter(uint64_t time){
-	if(!clock_epoch){clock_epoch=time;clock_base=0;	/* E5: upstream reads its saved 32 kHz count at E6 c6826f78; no E5 twin found */}
+	if(!clock_epoch){
+		clock_epoch=time;
+#ifdef E72_FW091004
+		/* e72-linux: the E72 twin of upstream's E6 c6826f78: the last 32 kHz count the firmware's helper
+		   (c63bf592, live on the E72) saw under Symbian. Going on from it keeps the helper's delta small;
+		   from 0 it would take the step as a 2^32 wrap and move the ms clock a day ahead */
+		clock_base=*(volatile uint32_t *)E72_CLK32_LAST;
+#else
+		clock_base=0;	/* E5: upstream reads its saved 32 kHz count at E6 c6826f78; no E5 twin found */
+#endif
+	}
 	uint64_t elapsed=time-clock_epoch;
 	*(volatile uint32_t *)0xc603334c=(uint32_t)(elapsed*384/10);
 	*(volatile uint32_t *)0xc6033350=clock_base+(uint32_t)(elapsed*32768/1000000);
