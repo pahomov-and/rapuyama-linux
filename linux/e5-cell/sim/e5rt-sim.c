@@ -2198,6 +2198,14 @@ static int e5rt_main(int argc, char **argv)
 			fprintf(stderr, "snapshot unusable: %u task(s) would return into Symbian code; reboot the phone for a new snapshot\n", bad);
 			return 3;
 		}
+		/* the snapshot caught the firmware inside an interrupt handler: the first schedule asserts
+		 * "THIS_FUNCTION_CANNOT_BE_CALLED_FROM_INTERRUPT_CONTEXT" (os_rap.c:1400, rec/016: flag 1,
+		 * rec/001..015 all 0) */
+		if (*(const uint8_t *)(uintptr_t)E72_IN_IRQ) {
+			fprintf(stderr, "snapshot unusable: taken inside a firmware interrupt handler (%08x = %u); reboot the phone for a new snapshot\n",
+				E72_IN_IRQ, *(const uint8_t *)(uintptr_t)E72_IN_IRQ);
+			return 3;
+		}
 	}
 #endif
 	/* I/O windows the firmware may touch: private anonymous pages, no hardware */
