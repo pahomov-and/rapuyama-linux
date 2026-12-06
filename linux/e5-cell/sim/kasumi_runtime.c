@@ -65,8 +65,8 @@ static int private_range(uint32_t address,uint32_t size){
 }
 
 static void f8_batch(const uint8_t *batch,const unsigned char *key,uint32_t bearer,uint32_t direction){
-	void (*schedule)(const unsigned char *)=(void *)0xc6655d0f;
-	void (*cipher)(unsigned char *)=(void *)0xc6655c9b;
+	void (*schedule)(const unsigned char *)=(void *)FW(0xc6655d0f, E72_KASUMI_KEYSCHED);
+	void (*cipher)(unsigned char *)=(void *)FW(0xc6655c9b, E72_KASUMI_CIPHER);
 	if(!batch){return;}
 	uint32_t address=(uintptr_t)batch;
 	if(!private_range(address,4) || (address&3) || bearer>31 || direction>1){invalid();}
@@ -105,11 +105,11 @@ static void f8_batch(const uint8_t *batch,const unsigned char *key,uint32_t bear
 static uint32_t kasumi_stack[2048] __attribute__((aligned(8)));
 static uint32_t f9_soft(uint32_t a0,uint32_t a1,uint32_t a2,uint32_t a3,uint32_t s0,uint32_t s1,uint32_t s2){
 	const uint32_t a[7]={a0,a1,a2,a3,s0,s1,s2};
-	return call_on_stack(kasumi_stack+2048,(void *)0xc6655f13,a,7);
+	return call_on_stack(kasumi_stack+2048,(void *)FW(0xc6655f13, E72_KASUMI_SW_F9),a,7);
 }
 static uint32_t f8_soft(uint32_t a0,uint32_t a1,uint32_t a2,uint32_t a3,uint32_t s0,uint32_t s1){
 	const uint32_t a[6]={a0,a1,a2,a3,s0,s1};
-	return call_on_stack(kasumi_stack+2048,(void *)0xc6655e59,a,6);
+	return call_on_stack(kasumi_stack+2048,(void *)FW(0xc6655e59, E72_KASUMI_SW_F8),a,6);
 }
 static void f8_batch_private(const uint8_t *batch,const unsigned char *key,uint32_t bearer,uint32_t direction){
 	const uint32_t a[4]={(uintptr_t)batch,(uintptr_t)key,bearer,direction};
@@ -121,25 +121,25 @@ static void thumb_bl(uint32_t site,uint32_t target){
 	*(uint16_t *)site=hi;*(uint16_t *)(site+2)=lo;
 }
 void isi_kasumi_patches(void){
-	if(*(uint16_t *)0xc6655426!=0xd30a || *(uint16_t *)0xc6655508!=0xd30b){fprintf(stderr,"unsupported KASUMI selectors\n");_Exit(1);}
+	if(*(uint16_t *)FW(0xc6655426, E72_KASUMI_SELECTOR)!=0xd30a || *(uint16_t *)FW(0xc6655508, E72_KASUMI_F9_BLO)!=0xd30b){fprintf(stderr,"unsupported KASUMI selectors\n");_Exit(1);}
 	static const unsigned char batch_entry[]={0xff,0xb5,0x84,0xb0,0x00,0x24,0x00,0x28,0x05,0x46,0xa4,0x46};
-	if(memcmp((void *)0xc6655aac,batch_entry,sizeof(batch_entry))){fprintf(stderr,"unsupported KASUMI f8 batch\n");_Exit(1);}
-	*(uint16_t *)0xc6655426=0x46c0;
-	*(uint16_t *)0xc6655508=0x46c0;
+	if(memcmp((void *)FW(0xc6655aac, E72_KASUMI_F8_BATCH),batch_entry,sizeof(batch_entry))){fprintf(stderr,"unsupported KASUMI f8 batch\n");_Exit(1);}
+	*(uint16_t *)FW(0xc6655426, E72_KASUMI_SELECTOR)=0x46c0;
+	*(uint16_t *)FW(0xc6655508, E72_KASUMI_F9_BLO)=0x46c0;
 	static const unsigned char bl9[]={0x00,0xf0,0xf9,0xfc},bl8[]={0x00,0xf0,0x0e,0xfd};	/* bl c6655f12 / bl c6655e58 */
-	if(memcmp((void *)0xc665551c,bl9,4) || memcmp((void *)0xc6655438,bl8,4)){fprintf(stderr,"unsupported KASUMI software calls\n");_Exit(1);}
-	isi_thumb_redirect((void *)0xc6655524,(uintptr_t)f9_soft);thumb_bl(0xc665551c,0xc6655524);	/* veneers in the dead hardware blocks */
-	isi_thumb_redirect((void *)0xc6655440,(uintptr_t)f8_soft);thumb_bl(0xc6655438,0xc6655440);
-	isi_thumb_redirect((void *)0xc6655aac,(uintptr_t)f8_batch_private);
+	if(memcmp((void *)FW(0xc665551c, E72_KASUMI_BL9_SITE),bl9,4) || memcmp((void *)FW(0xc6655438, E72_KASUMI_BL8_SITE),bl8,4)){fprintf(stderr,"unsupported KASUMI software calls\n");_Exit(1);}
+	isi_thumb_redirect((void *)FW(0xc6655524, E72_KASUMI_HW_BLOCK9),(uintptr_t)f9_soft);thumb_bl(FW(0xc665551c, E72_KASUMI_BL9_SITE),FW(0xc6655524, E72_KASUMI_HW_BLOCK9));	/* veneers in the dead hardware blocks */
+	isi_thumb_redirect((void *)FW(0xc6655440, E72_KASUMI_HW_BLOCK8),(uintptr_t)f8_soft);thumb_bl(FW(0xc6655438, E72_KASUMI_BL8_SITE),FW(0xc6655440, E72_KASUMI_HW_BLOCK8));
+	isi_thumb_redirect((void *)FW(0xc6655aac, E72_KASUMI_F8_BATCH),(uintptr_t)f8_batch_private);
 }
 int isi_kasumi_selftest(void){
 	/* ETSI TS135203 4.5 (f8 test set 1), through the redirected E5 batch entry */
 	const unsigned char key[]={0x5a,0xcb,0x1d,0x64,0x4c,0x0d,0x51,0x20,0x4e,0xa5,0xf1,0x45,0x10,0x10,0xd8,0x52};
 	const unsigned char plain[]={0xad,0x9c,0x44,0x1f,0x89,0x0b,0x38,0xc4,0x57,0xa4,0x9d,0x42,0x14,0x07,0xe8};
 	const unsigned char expected[]={0x9b,0xc9,0x2c,0xa8,0x03,0xc6,0x7b,0x28,0xa1,0x1a,0x4b,0xee,0x5a,0x0c,0x25};
-	void *(*allocate)(unsigned)=(void *)0xc63c646d;
-	void (*release)(void *)=(void *)0xc63c69bf;
-	void (*batch_entry)(void *,void *,unsigned,unsigned)=(void *)0xc6655aad;
+	void *(*allocate)(unsigned)=(void *)FW(0xc63c646d, E72_FW_ALLOCATE);
+	void (*release)(void *)=(void *)FW(0xc63c69bf, E72_FW_RELEASE);
+	void (*batch_entry)(void *,void *,unsigned,unsigned)=(void *)FW(0xc6655aad, (E72_KASUMI_F8_BATCH|1u));
 	unsigned char *storage=allocate(96);if(!storage){return 1;}
 	uint32_t *batch=(void *)storage;
 	unsigned char *testkey=storage+48,*data=storage+64;
@@ -161,7 +161,7 @@ int isi_kasumi_selftest(void){
 		{"D42F682428201CAFCD9F97945E6DE7B7","B5924384328A4AE00B737109F8B6C8DD2B4DB63DD533981CEB19AAD52A5B2BC0",0x3EDC87E2,0xA4F2D8E2,1,254,0xA9DAF1FF},
 		{"FDB9CFDF28936CC483A31869D81B8FAB","5932BC0ACE2B0ABA33D8AC188AC54F346FAD10BF9DEE2920B43BD0C53A915CB7DF6CAA72053ABFF2",0x36AF6144,0x9838F03A,1,319,0x1537D316},
 	};
-	void (*f9)(const void *,uint32_t,const void *,uint32_t,uint32_t,void *,uint32_t,uint32_t)=(void *)0xc66554c7;
+	void (*f9)(const void *,uint32_t,const void *,uint32_t,uint32_t,void *,uint32_t,uint32_t)=(void *)FW(0xc66554c7, E72_KASUMI_F9);
 	int bad=0;
 	for(unsigned t=0;t<3;t++){
 		unsigned char *m=allocate(128);if(!m){return 1;}
@@ -179,7 +179,7 @@ int isi_kasumi_selftest(void){
 	if(bad){fprintf(stderr,"UMTS f9 software mismatch\n");return 1;}
 	/* the traced single-message f8 wrapper c66553d5 (selector c6655426 NOPed: software c6655e58):
 	   data, bits, CK, COUNT-C; stack bearer, direction, algorithm (1 = UEA1) */
-	void (*f8_single)(void *,uint32_t,const void *,uint32_t,uint32_t,uint32_t,uint32_t)=(void *)0xc66553d5;
+	void (*f8_single)(void *,uint32_t,const void *,uint32_t,uint32_t,uint32_t,uint32_t)=(void *)FW(0xc66553d5, E72_KASUMI_F8_WRAPPER);
 	unsigned char *w=allocate(64);if(!w){return 1;}
 	memcpy(w+32,key,16);memcpy(w,plain,sizeof(plain));w[15]=0xa5;
 	f8_single(w,120,w+32,0xfa556b26,3,1,1);
@@ -194,7 +194,7 @@ int isi_kasumi_selftest(void){
 		memset(st,0,48);st[0]=1;((uint32_t *)st)[1]=(uintptr_t)m;((uint32_t *)st)[2]=120;((uint32_t *)st)[3]=0xfa556b26;
 		uint32_t ab[4]={(uintptr_t)st,(uintptr_t)(m+32),3,1};
 		fprintf(stderr,"KASUMI stack depth: f9 c66554c7 %u, f8 wrapper c66553d5 %u, f8 batch c6655aad %u bytes\n",
-			stack_depth((void *)0xc66554c7,a9,8),stack_depth((void *)0xc66553d5,a8,7),stack_depth((void *)0xc6655aad,ab,4));
+			stack_depth((void *)FW(0xc66554c7, E72_KASUMI_F9),a9,8),stack_depth((void *)FW(0xc66553d5, E72_KASUMI_F8_WRAPPER),a8,7),stack_depth((void *)FW(0xc6655aad, (E72_KASUMI_F8_BATCH|1u)),ab,4));
 		release(st);release(m);
 	}
 	puts("original software KASUMI: ETSI 120-bit UMTS f8 through the E5 batch layout, per-record COUNT, selectors patched; UIA1 f9 ETSI sets 1-3 through c66554c7, f8 set 1 through the wrapper c66553d5");return 0;

@@ -23,6 +23,9 @@ done
 S="$HERE/sim"
 "${CC[@]}" -I "$S" -o "$OUT/e5rt" "$S/e5rt-sim.c" "$S/sim_runtime.c" "$S/os_timer_runtime.c" \
 	"$S/identity_runtime.c" "$S/kasumi_runtime.c"
+# E72 (RM-530) fw 091.004: same sources behind sim/fwsel.h, plus the measurement tap (off by default)
+"${CC[@]}" -I "$S" -DE72_FW091004 -pthread -o "$OUT/e72rt" "$S/e5rt-sim.c" "$S/sim_runtime.c" \
+	"$S/os_timer_runtime.c" "$S/identity_runtime.c" "$S/kasumi_runtime.c" "$S/meas_tap.c"
 if [ -n "${2:-}" ]; then
 	KB="$(cd "$2" && pwd)"
 	cp "$HERE/e5mem/e5mem.c" "$HERE/e5mem/Kbuild" "$OUT/"

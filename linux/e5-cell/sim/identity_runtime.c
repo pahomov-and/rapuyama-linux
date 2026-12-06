@@ -13,7 +13,7 @@
 #include "identity_runtime.h"
 #include "thumb_redirect.h"
 
-#define READER 0xc636a06eu
+#define READER FW(0xc636a06eu, E72_IDENTITY_READER)
 #define POOL_LO 0xc6b0002cu
 #define POOL_HI 0xc6b08000u
 
@@ -66,18 +66,18 @@ void isi_identity_report(void){
 	if(count!=secure_reported && secure_reported<16){fprintf(stderr,"secure service call answered -1 (%u calls, last op %02x req ..%06x)\n",count,secure_last_arg>>24,secure_last_arg&0xffffff);secure_reported=count;}
 }
 int isi_identity_attach(void){
-	static const unsigned char item_entry[]={0xfe,0xb5,0x05,0x46,0x0e,0x46,0x9a,0x4c,0x9b,0x48,0xa0,0x60};
-	if(memcmp((void *)0xc636a9e6u,item_entry,sizeof(item_entry))){return -1;}
-	isi_thumb_redirect((void *)0xc636a9e6u,(uintptr_t)secure_item_size);
-	static const unsigned char v2p_entry[]={0x70,0xb5,0x05,0x46,0xb7,0x4c,0x20,0x68};
+	static const unsigned char item_entry[]={0xfe,0xb5,0x05,0x46,0x0e,0x46,FW(0x9a,0x60),0x4c,FW(0x9b,0x5e),0x48,0xa0,0x60};
+	if(memcmp((void *)FW(0xc636a9e6u, E72_SECURE_ITEM_SIZE),item_entry,sizeof(item_entry))){return -1;}
+	isi_thumb_redirect((void *)FW(0xc636a9e6u, E72_SECURE_ITEM_SIZE),(uintptr_t)secure_item_size);
+	static const unsigned char v2p_entry[]={0x70,0xb5,0x05,0x46,FW(0xb7,0xbf),0x4c,0x20,0x68};
 	static const unsigned char call_entry[]={0x0f,0xb4,0x10,0xb5,0xff,0xf7,0xec,0xef};
-	if(memcmp((void *)0xc63ebfbau,v2p_entry,sizeof(v2p_entry)) || memcmp((void *)0xc636b908u,call_entry,sizeof(call_entry))){return -1;}
-	*(volatile uint16_t *)0xc63ebfbau=0x4770;	/* bx lr: the address comes back unchanged */
+	if(memcmp((void *)FW(0xc63ebfbau, E72_HOST_V2P),v2p_entry,sizeof(v2p_entry)) || memcmp((void *)FW(0xc636b908u, E72_SECURE_CALL),call_entry,sizeof(call_entry))){return -1;}
+	*(volatile uint16_t *)FW(0xc63ebfbau, E72_HOST_V2P)=0x4770;	/* bx lr: the address comes back unchanged */
 	/* the services first look their item name up in a secure-shared table (*(c6831100 + 4) =
 	   cb294000 in the Symbian boot, not mapped in e5rt). With no table the lookup c636969a
 	   returns -2 and the service returns -1 before any secure call. */
-	if(*(volatile uint32_t *)0xc6831104u-0xcb000000u<0x1000000u){*(volatile uint32_t *)0xc6831104u=0;}
-	isi_thumb_redirect((void *)0xc636b908u,(uintptr_t)secure_entry);
+	if(*(volatile uint32_t *)FW(0xc6831104u, E72_SECURE_TABLE_PTR)-0xcb000000u<0x1000000u){*(volatile uint32_t *)FW(0xc6831104u, E72_SECURE_TABLE_PTR)=0;}
+	isi_thumb_redirect((void *)FW(0xc636b908u, E72_SECURE_CALL),(uintptr_t)secure_entry);
 	if(!loaded){return 0;}
 	void *entry=(void *)READER;
 	static const unsigned char expected[]={0x70,0xb5,0x06,0x46,0xe7,0x4d,0xe5,0x48,0x0c,0x46,0xa8,0x60};

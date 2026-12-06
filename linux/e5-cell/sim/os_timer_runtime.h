@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #ifndef RYISI_OS_TIMER_RUNTIME_H
 #define RYISI_OS_TIMER_RUNTIME_H
+#include "fwsel.h"	/* E5 / E72 firmware addresses: FW(e5, e72) */
 
 void isi_os_timer_patches(void);
 int isi_os_timer_selftest(void);

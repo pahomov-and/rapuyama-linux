@@ -38,6 +38,7 @@
 #include "os_timer_runtime.h"
 #include "identity_runtime.h"
 #include "kasumi_runtime.h"
+#include "meas_tap.h"
 #include "thumb_redirect.h"
 #include <ctype.h>
 #include <sys/mman.h>
@@ -45,32 +46,47 @@
 #include <unistd.h>
 
 #define CODE 0xc6300000u	/* phys 0x10480000 */
-#define CODE_SIZE 0x3ae000u
+#define CODE_SIZE FW(0x3ae000u, E72_CODE_SIZE)
 #define DATA 0xc6800000u	/* phys 0x1fd50000 */
 #define DATA_SIZE 0x280000u
 #define SECURE 0xc6b00000u	/* phys 0x1ffe0000 */
 #define SECURE_SIZE 0x10000u
 
 /* E5 firmware entry points (thumb, bit 0 set) */
-#define FW_ALLOCATE 0xc63c646du
-#define FW_SEND 0xc635b4e3u	/* frame from the host -> router task 0x21 */
+#define FW_ALLOCATE FW(0xc63c646du, E72_FW_ALLOCATE)
+#define FW_SEND FW(0xc635b4e3u, E72_FW_SEND)	/* frame from the host -> router task 0x21 */
 static int quiet;	/* E5RT_QUIET=1: no per-frame MDI / host frame lines (each was dozens of unbuffered writes) */
-#define FW_RECEIVE 0xc63bef51u
-#define FW_RELEASE 0xc63c69bfu
-#define FW_SCHEDULE 0xc63bca37u
-#define FW_MDI_RX_IRQ 0xc63c8f6du	/* IRQ 0x13 handler */
-#define FW_MDI_TX_IRQ 0xc63c9031u	/* IRQ 0x15: AP descriptors consumed */
-#define FW_MDI_EVENT_IRQ 0xc63c8e0du	/* IRQ 0x17 */
-#define SWD_STACK 0xd2000u		/* PA_SWD borrowed stack inside the ISASW data (sp c68d7e6c) */
+#define FW_RECEIVE FW(0xc63bef51u, E72_FW_RECEIVE)
+#define FW_RELEASE FW(0xc63c69bfu, E72_FW_RELEASE)
+#define FW_SCHEDULE FW(0xc63bca37u, E72_FW_SCHEDULE)
+#define FW_MDI_RX_IRQ FW(0xc63c8f6du, E72_FW_MDI_RX_IRQ)	/* IRQ 0x13 handler */
+#define FW_MDI_TX_IRQ FW(0xc63c9031u, E72_FW_MDI_TX_IRQ)	/* IRQ 0x15: AP descriptors consumed */
+#define FW_MDI_EVENT_IRQ FW(0xc63c8e0du, E72_FW_MDI_EVENT_IRQ)	/* IRQ 0x17 */
+#define SWD_STACK FW(0xd2000u, E72_SWD_STACK)		/* PA_SWD borrowed stack inside the ISASW data (sp c68d7e6c) */
 #define MDI_AP 0xc601bce0u	/* AP->DSP ring header + 16 x 4-word slots (pa 0x30003ce0) */
 #define MDI_DSP 0xc601bdf0u	/* DSP->AP ring (pa 0x30003df0) */
 #define DSP_BUF 0xcb500000u	/* DSP shared buffers, pa 0x10140000 (dsp address = pa - 0x10000000) */
-#define DATA_PA 0x1fd50000u
-#define FW_ASSERT 0xc63d8864u	/* thumb handler (expr, file, line) */
-#define FW_RESET 0xc63d7be4u	/* reset(reason) */
-#define HOST_QUEUE 0xc6836838u	/* queue of task 0x2f (E6: 0xc681c11c, task 0x30) */
-#define SCHED 0xc6835c3cu	/* +2 = current task, 0x2f when idle */
-#define STACK_GUARDS 0xc6672564u	/* per task: address of its stack guard word, must hold 0xaaaaaaaa (task switch c6658af4) */
+#define DATA_PA FW(0x1fd50000u, E72_DATA_PA)
+#define FW_ASSERT FW(0xc63d8864u, E72_FW_ASSERT)	/* thumb handler (expr, file, line) */
+#define FW_RESET FW(0xc63d7be4u, E72_FW_RESET)	/* reset(reason) */
+#define HOST_QUEUE FW(0xc6836838u, E72_HOST_QUEUE)	/* queue of task 0x2f (E6: 0xc681c11c, task 0x30) */
+#define SCHED FW(0xc6835c3cu, E72_SCHED)	/* +2 = current task, 0x2f when idle */
+#define STACK_GUARDS FW(0xc6672564u, E72_STACK_GUARDS)	/* per task: address of its stack guard word, must hold 0xaaaaaaaa (task switch c6658af4) */
+#if FW_E72
+#include "e72_fw091004_check.h"
+/* E72: every mapped fw 091.004 code address must hold the bytes of the fw 091.004 dump before e5rt
+ * patches or calls anything; otherwise refuse to start (no firmware code has run yet) */
+__attribute__((noinline)) static int e72_fw_check(const struct fw_check *c, unsigned n)
+{
+	unsigned bad = 0;
+	for (unsigned i = 0; i < n; i++)
+		if (memcmp((const void *)(uintptr_t)c[i].address, c[i].bytes, sizeof(c[i].bytes)) && bad++ < 4)
+			fprintf(stderr, "unsupported firmware: %s at %08x differs from E72 fw 091.004\n", c[i].name, c[i].address);
+	if (bad)
+		fprintf(stderr, "unsupported firmware: %u of %u checks failed, not starting\n", bad, n);
+	return bad != 0;
+}
+#endif
 static int stack_guard_broken(unsigned t)
 {
 	uint32_t g = ((const uint32_t *)(uintptr_t)STACK_GUARDS)[t];
@@ -150,7 +166,7 @@ void e5rt_firmware_reset(uint32_t reason, uint32_t unused1, uint32_t unused2, ui
 				for (unsigned i = 0; i < 96 && g + 4 * i + 4 <= DATA + DATA_SIZE; i++) {
 					uint32_t v = ((const uint32_t *)(uintptr_t)g)[i];
 					extern char __executable_start[], etext[];
-					int fw = (v >= 0xc6300000 && v < 0xc66ae000) || (v >= 0xc60f0000 && v < 0xc60f1000);
+					int fw = (v >= 0xc6300000 && v < FW(0xc66ae000, E72_CODE_END)) || (v >= 0xc60f0000 && v < 0xc60f1000);
 					int ours = v >= (uintptr_t)__executable_start && v < (uintptr_t)etext;
 					if (fw || ours || i < 4)
 						fprintf(stderr, "  +%03x %08x%s\n", 4 * i, v, ours ? " (e5rt)" : "");
@@ -191,7 +207,7 @@ static void trap(uint32_t site, void (*handler)())
  * frame to GPDS (0x31). Per message: destination task, current task and the first 10 bytes (the
  * Phonet-like header). The hook keeps to a few words of stack (firmware task stacks are small);
  * printing happens in the serve loop. Trampoline = the 8 original bytes + jump back to the bl. */
-#define FW_SEND_TASK 0xc63bdbe4u
+#define FW_SEND_TASK FW(0xc63bdbe4u, E72_FW_SEND_TASK)
 static int msg_trace, msg_armed;
 static int hs_trace;	/* E5RT_HS_TRACE, below */
 static uint32_t hs_d8_ms;
@@ -200,7 +216,7 @@ static struct { uint32_t ms; uint8_t to, from, n, head[64]; } msgs[2048];
 static unsigned msgs_l1;	/* L1 transport-block messages captured at 64 bytes (first 400) */
 static unsigned msgs_head, msgs_tail, msgs_printed, msgs_dropped;
 static uint32_t (*send_task_original)(uint32_t, uint32_t);
-static uint32_t (*const current_task)(void) = (void *)(uintptr_t)0xc63bdbc9u;
+static uint32_t (*const current_task)(void) = (void *)(uintptr_t)FW(0xc63bdbc9u, E72_FW_CURRENT_TASK);
 static uint64_t monotonic_ms(void);
 static uint32_t send_task_hook(uint32_t task, uint32_t message)
 {
@@ -363,7 +379,7 @@ static void msg_trace_flush(void)
  *   here they count and log their arguments (an area the firmware cleans is one the DSP will read).
  * - tx descriptor type 06 payloads (first 64 bytes).
  * - Snapshots (fork: copy-on-write view of e5rt's private copies + the real memory read at once):
- *   private ISASW data / DSP window and the real ones (pa 0x1fd50000 via /dev/mem, pa 0x10140000 via
+ *   private ISASW data / DSP window and the real ones (pa FW(0x1fd50000, E72_DATA_PA) via /dev/mem, pa 0x10140000 via
  *   the mdi mmap, read-only) at arming, 1 s and 3 s after the first CELL_DCH slot report (d8)
  *   or 20 s after arming without one. Files in E5RT_HS_DIR (default /tmp/hs). */
 static volatile sig_atomic_t hs_stop;	/* SIGTERM: leave the serve loop, print the summary */
@@ -405,7 +421,7 @@ __asm__(".text\n.balign 4\n" HS_VENEER(0) HS_VENEER(1) HS_VENEER(2) HS_VENEER(3)
 void hs_v0(void), hs_v1(void), hs_v2(void), hs_v3(void), hs_v4(void);
 static void hs_install(void)
 {
-	static const uint32_t site[5] = {0xc63ec10c, 0xc63ec13e, 0xc63ec17c, 0xc63ec1ba, 0xc63ec1f8};
+	static const uint32_t site[5] = {FW(0xc63ec10c, E72_HOST_SVC_58), FW(0xc63ec13e, E72_HOST_SVC_5C), FW(0xc63ec17c, E72_HOST_SVC_60), FW(0xc63ec1ba, E72_HOST_SVC_64), FW(0xc63ec1f8, E72_HOST_SVC_68)};
 	static void (*const hook[5])(void) = {hs_v0, hs_v1, hs_v2, hs_v3, hs_v4};
 	for (unsigned i = 0; i < 5; i++) {	/* patches() wrote bx lr over the push: check it + the next insn */
 		const unsigned char *s = (const unsigned char *)(uintptr_t)site[i];
@@ -466,7 +482,7 @@ static void hs_real(const char *tag, const char *what, const char *blob, size_t 
 		}
 	}
 	static char buf[65536];
-	snprintf(buf, sizeof(buf), "/sys/kernel/debug/e5mem/%s", blob);
+	snprintf(buf, sizeof(buf), FW("/sys/kernel/debug/e5mem/%s", "/sys/kernel/debug/e72mem/%s"), blob);
 	int in = open(buf, O_RDONLY), out = in < 0 ? -1 : open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	if (in >= 0 && off && lseek(in, off, SEEK_SET) != (off_t)off) {
 		close(in);
@@ -492,7 +508,7 @@ static void hs_snapshot(const char *tag)
 		alarm(0);
 		hs_file(tag, "priv-ap", (const void *)(uintptr_t)DATA, DATA_SIZE);
 		hs_file(tag, "priv-dsp", (const void *)(uintptr_t)DSP_BUF, 0x80000);
-		hs_real(tag, "real-ap", "1fd50000", 0, DATA_SIZE, 0);	/* /dev/mem refuses it: e5mem */
+		hs_real(tag, "real-ap", FW("1fd50000", "17d50000"), 0, DATA_SIZE, 0);	/* /dev/mem refuses it: e5mem */
 		hs_real(tag, "real-dsp", "10000000", 0x140000, 0x80000, 0);	/* e5mem too: no new mapping of the DSP window (its kernel alias already existed in the good xg28) */
 		_exit(0);
 	}
@@ -537,32 +553,39 @@ static void hs_summary(void)
 static void patches(void)
 {
 	static const uint32_t bx_lr[] = {
-		0xc63d83cc, 0xc63d83da,		/* critical section enter/exit: INTC writes */
-		0xc63b9d16,			/* c6033340 timer helper */
-		0xc6658dcc,			/* veneer */
-		0xc63ec10c, 0xc63ec13e, 0xc63ec17c, 0xc63ec1ba, 0xc63ec1f8,
+		FW(0xc63d83cc, E72_CRIT_EXIT), FW(0xc63d83da, E72_CRIT_ENTER),		/* critical section enter/exit: INTC writes */
+		FW(0xc63b9d16, E72_C6033340_HELPER),			/* c6033340 timer helper */
+		FW(0xc6658dcc, E72_DSP_INVALIDATE),			/* veneer */
+		FW(0xc63ec10c, E72_HOST_SVC_58), FW(0xc63ec13e, E72_HOST_SVC_5C), FW(0xc63ec17c, E72_HOST_SVC_60), FW(0xc63ec1ba, E72_HOST_SVC_64), FW(0xc63ec1f8, E72_HOST_SVC_68),
 	};
 	for (unsigned i = 0; i < sizeof(bx_lr) / sizeof(bx_lr[0]); i++)
 		thumb16(bx_lr[i], 0x4770);
-	thumb16(0xc63ec494, 0x2000);	/* movs r0,#0; bx lr */
-	thumb16(0xc63ec496, 0x4770);
+	thumb16(FW(0xc63ec494, E72_HOST_SVC_MOVS0), 0x2000);	/* movs r0,#0; bx lr */
+	thumb16(FW(0xc63ec496, (E72_HOST_SVC_MOVS0+2u)), 0x4770);
 	/* E6 had INTC wrappers, the E5 inlines them: NOP the two bl's */
-	thumb16(0xc63b9bba, 0x46c0); thumb16(0xc63b9bbc, 0x46c0);
-	thumb16(0xc63b9cfa, 0x46c0); thumb16(0xc63b9cfc, 0x46c0);
-	word(0xc6658ce4, 0xe3a00013);	/* get CPSR -> SVC mode */
-	word(0xc6658ce8, 0xe12fff1e);
-	word(0xc6658da4, 0xe12fff1e);	/* cache barrier -> bx lr */
+	thumb16(FW(0xc63b9bba, E72_INTC_NOP_1), 0x46c0); thumb16(FW(0xc63b9bbc, (E72_INTC_NOP_1+2u)), 0x46c0);
+	thumb16(FW(0xc63b9cfa, E72_INTC_NOP_2), 0x46c0); thumb16(FW(0xc63b9cfc, (E72_INTC_NOP_2+2u)), 0x46c0);
+	word(FW(0xc6658ce4, E72_GET_CPSR), 0xe3a00013);	/* get CPSR -> SVC mode */
+	word(FW(0xc6658ce8, (E72_GET_CPSR+4u)), 0xe12fff1e);
+	word(FW(0xc6658da4, E72_CACHE_BARRIER), 0xe12fff1e);	/* cache barrier -> bx lr */
 	trap(FW_ASSERT, (void (*)())firmware_assert);
 	trap(FW_RESET, reset_entry);
-	trap(0xc63c9d30, (void (*)())ring_panic);	/* MDI ring dump + reset 0xd (diagnostic) */
+	trap(FW(0xc63c9d30, E72_FW_RING_DUMP), (void (*)())ring_panic);	/* MDI ring dump + reset 0xd (diagnostic) */
 	/* DSP measurement frames (res 0x38 msg 0x15, from dev 0x7c) with a type-1 sub-block whose u16 at +6
 	 * is 0 make the sub-block parser c635492c call reset 0xa after it has already handled the block
 	 * (phone xo2/xo5: the DSP keeps the radio session it had under Symbian). Development patch: NOP the
 	 * reset call, the parser continues with the next sub-block (no E6 twin, upstream never met it) */
-	static const unsigned char reset_a[] = {0x0a, 0x20, 0x83, 0xf0, 0xee, 0xf8};	/* movs r0,#0xa; bl c63d7be4 at c6354a02 */
-	if (!memcmp((void *)0xc6354a02u, reset_a, sizeof(reset_a))) {
-		thumb16(0xc6354a04, 0x46c0);
-		thumb16(0xc6354a06, 0x46c0);
+	static const unsigned char reset_a[] = {0x0a, 0x20, 0x83, 0xf0, FW(0xee, 0x36), FW(0xf8, 0xfd)};	/* movs r0,#0xa; bl c63d7be4 at c6354a02 */
+#if FW_E72	/* the charger I2C bus belongs to Linux (i2c3, bq2415x): every HAL I2C request = "queue full" (2) */
+	static const uint32_t i2c_req[] = {E72_I2C_REQ_1, E72_I2C_REQ_2, E72_I2C_REQ_3, E72_I2C_REQ_4, E72_I2C_REQ_5, E72_I2C_REQ_6};
+	for (unsigned i = 0; i < sizeof(i2c_req) / sizeof(i2c_req[0]); i++) {	/* bytes checked by e72_fw_check */
+		thumb16(i2c_req[i], 0x2000 | E72_I2C_QUEUE_FULL);	/* movs r0, #2 */
+		thumb16(i2c_req[i] + 2, 0x4770);	/* bx lr */
+	}
+#endif
+	if (!memcmp((void *)FW(0xc6354a02u, E72_RESET_A_SITE), reset_a, sizeof(reset_a))) {
+		thumb16(FW(0xc6354a04, (E72_RESET_A_SITE+2u)), 0x46c0);
+		thumb16(FW(0xc6354a06, (E72_RESET_A_SITE+4u)), 0x46c0);
 	}
 }
 
@@ -736,8 +759,8 @@ static int dsp_tx_selftest(void)
  * sector writes for the host; api(13, callback) hands them over. They go to a
  * private volatile store, the physical RAM drives are never written. Without it
  * a firmware task that writes a sector waits forever. */
-#define SBIF_API 0xc6346c37u		/* E6 c623ae0f: cmd 13 = drain to callback */
-#define SBIF_CONTROL 0xc682baa4u	/* E6 c6813f48/58, same layout */
+#define SBIF_API FW(0xc6346c37u, E72_SBIF_API)		/* E6 c623ae0f: cmd 13 = drain to callback */
+#define SBIF_CONTROL FW(0xc682baa4u, E72_SBIF_CONTROL)	/* E6 c6813f48/58, same layout */
 static unsigned char sbif_store[0xfc000];
 static int sbif_attached;
 static unsigned sbif_writes;
@@ -861,7 +884,7 @@ static void ul_tb_put(int fd, const uint8_t *payload, uint32_t size)
 	if (ul_puts++ < 5) {
 		/* first few: read the real window back through e5mem (debugfs, no lasting mapping) */
 		static uint8_t back[UL_TB_SIZE];
-		int in = open("/sys/kernel/debug/e5mem/10000000", O_RDONLY);
+		int in = open(FW("/sys/kernel/debug/e5mem/10000000", "/sys/kernel/debug/e72mem/10000000"), O_RDONLY);
 		ssize_t got = in < 0 ? -1 : pread(in, back, n, 0x140000 + offset);
 		if (in >= 0)
 			close(in);
@@ -891,8 +914,8 @@ static void tx_scan(const uint8_t *b, uint32_t size)
 		uint32_t le = (uint32_t)b[o + 3] << 24 | b[o + 2] << 16 | b[o + 1] << 8 | b[o];
 		const char *what = NULL;
 		uint32_t v = 0;
-		if (be - 0x0fd50000u < DATA_SIZE) what = "ap-be", v = be;
-		else if (le - 0x0fd50000u < DATA_SIZE) what = "ap-le", v = le;
+		if (be - FW(0x0fd50000u, (E72_DATA_PA-0x10000000u)) < DATA_SIZE) what = "ap-be", v = be;
+		else if (le - FW(0x0fd50000u, (E72_DATA_PA-0x10000000u)) < DATA_SIZE) what = "ap-le", v = le;
 		else if (be - DATA < DATA_SIZE || le - DATA < DATA_SIZE) what = "virt-data", v = be - DATA < DATA_SIZE ? be : le;
 		else if (be - DSP_BUF < 0x80000u || le - DSP_BUF < 0x80000u) what = "virt-dsp", v = be - DSP_BUF < 0x80000u ? be : le;
 		else if (be - 0x140000u < 0x80000u && !(b[7] == 0x3b && b[9] == 0x61 && o == 26)) what = "dsp-be", v = be;
@@ -924,16 +947,16 @@ static void lat_add(unsigned *h, uint32_t *max, uint32_t us)
 }
 /* E5RT_FW_TRACE=all | id,id,.. (hex 0xa0..0xff): the firmware's own debug prints. Every trace site
  * is `if (flags[id - 0xa0]) { set id; vsnprintf-style print }` with the flag bytes at
- * *(void **)0xc685978c + 0xa0 (all 0 in a Symbian boot); the formatted text goes to the output
+ * *(void **)FW(0xc685978c, E72_FW_TRACE_FLAGS) + 0xa0 (all 0 in a Symbian boot); the formatted text goes to the output
  * hook c63552d4 (r0 = length, r1 = id << 16, r2 = text). The runtime sets the flags in its
  * private data and redirects c63552d4 into a ring (firmware stack: copy only), printed as
  * "fw <ms> <id>: text" by the serve loop. E5RT_FW_TRACE_OFF=id,.. clears chosen ids. */
-#define FW_DSP_INVALIDATE 0xc6658dccu	/* DSP get hook, defined with mdi below */
+#define FW_DSP_INVALIDATE FW(0xc6658dccu, E72_DSP_INVALIDATE)	/* DSP get hook, defined with mdi below */
 static unsigned dsp_get_calls;
 static uint32_t dsp_get_last[2];
 void dsp_get_veneer(void);
-#define FW_TRACE_FLAGS 0xc685978cu
-#define FW_TRACE_SINK 0xc63552d4u
+#define FW_TRACE_FLAGS FW(0xc685978cu, E72_FW_TRACE_FLAGS)
+#define FW_TRACE_SINK FW(0xc63552d4u, E72_FW_TRACE_SINK)
 static uint8_t fw_on[96];
 static int fw_trace;
 static struct { uint32_t ms; uint16_t id, n; char text[156]; } fw_ring[1024];
@@ -1009,18 +1032,18 @@ static void fw_summary(void)
 static void fw_soak_report(void)
 {
 	if (getenv("E5RT_SECURE_TEST")) {	/* the late-session crash path: "PA_DEVLOCK" read c636b106 */
-		uint32_t (*devlock)(uint32_t, uint32_t) = (uint32_t (*)(uint32_t, uint32_t))(uintptr_t)0xc636b107u;
+		uint32_t (*devlock)(uint32_t, uint32_t) = (uint32_t (*)(uint32_t, uint32_t))(uintptr_t)FW(0xc636b107u, E72_SOAK_DEVLOCK);
 		uint32_t r = devlock(0xc6b0002cu, 0xc6b00044u);
 		printf("secure selftest: PA_DEVLOCK read returned %08x\n", r);
 		isi_identity_report();
 	}
 	if (getenv("E5RT_DSP_GET_TEST")) {	/* the firmware's own invalidate path: c6564082(ptr, len) */
-		void (*invalidate)(uint32_t, uint32_t) = (void (*)(uint32_t, uint32_t))(uintptr_t)0xc6564083u;
+		void (*invalidate)(uint32_t, uint32_t) = (void (*)(uint32_t, uint32_t))(uintptr_t)FW(0xc6564083u, E72_SOAK_INVALIDATE);
 		invalidate(DSP_BUF + 0x5bd00, 0x40);
 		printf("dsp get selftest: calls %u, last %08x..%08x\n", dsp_get_calls, dsp_get_last[0], dsp_get_last[1]);
 	}
 	/* end-to-end check: the firmware's own id-0xa5 print wrapper (vsnprintf + output hook) */
-	void (*print_a5)(const char *, ...) = (void (*)(const char *, ...))(uintptr_t)0xc6563b85u;
+	void (*print_a5)(const char *, ...) = (void (*)(const char *, ...))(uintptr_t)FW(0xc6563b85u, E72_SOAK_PRINT_A5);
 	static const char fmt[] = "fw trace selftest %d %s";
 	print_a5(fmt, 42, "ok");
 	fw_flush();
@@ -1226,6 +1249,13 @@ static int mdi_pump(void)
 		}
 		if (!quiet)
 			printf("mdi rx %08x %08x %08x %08x\n", d[0], d[1], d[2], d[3]);
+#if MEAS_TAP	/* copy before the firmware sees the frame; payload = the driver's copy in our DSP window */
+		{
+			uint32_t off = d[3] - 0x140000u;
+			meas_tap_frame(d, off < 0x80000u ? (const uint8_t *)(uintptr_t)(DSP_BUF + off) : NULL,
+				       off < 0x80000u ? 0x80000u - off : 0, now_us());
+		}
+#endif
 		unsigned producer = *dsp & 31;
 		volatile uint32_t *slot = dsp + 1 + (producer & 15) * 4;
 		slot[0] = d[0]; slot[1] = d[1]; slot[2] = d[2]; slot[3] = d[3];
@@ -1280,12 +1310,12 @@ static int drain(void)
  * firmware a private copy, the physical drives are never written (upstream
  * ramdrives_private) */
 #define RAMDRIVES 0xcb600000u
-#define RAMDRIVES_PA 0x11200000u
+#define RAMDRIVES_PA FW(0x11200000u, E72_RAMDRIVES_PA)
 #define RAMDRIVES_SIZE 0xfc000u
 static int ramdrives(void)
 {
 	const uint32_t expected[] = {RAMDRIVES, 0x200, 0x7e000, 0, RAMDRIVES + 0x7e000, 0x200, 0x7e000, 1};
-	if (memcmp((void *)(uintptr_t)0xc6823f3cu, expected, sizeof(expected))) {
+	if (memcmp((void *)(uintptr_t)FW(0xc6823f3cu, E72_RAMDRIVE_TABLE), expected, sizeof(expected))) {
 		fprintf(stderr, "unsupported SBIF RAM drive table\n");
 		return 1;
 	}
@@ -1321,7 +1351,7 @@ static unsigned os_fired;	/* firmware timers expired on the Linux clock (E5RT_OS
 static void ramdrives_from_dump(const char *dir)
 {
 	region(0xcb600000u, 0xfc000);
-	fill(dir, "low-11200000.bin", 0, 0xcb600000u, 0xfc000);
+	fill(dir, "low-11200000.bin", FW(0, E72_RAMDRIVES_DUMP_OFF), 0xcb600000u, 0xfc000);
 }
 static int live(const char *device, int probe_dev, int probe_res, unsigned seconds, const char *packet_device)
 {
@@ -1550,8 +1580,12 @@ int main(int argc, char **argv)
 	alarm(15);
 
 	image(argv[1], "10480000.bin", CODE, CODE_SIZE);
-	image(argv[1], "1fd50000.bin", DATA, DATA_SIZE);
-	image(argv[1], "1ffe0000.bin", SECURE, SECURE_SIZE);
+#if FW_E72
+	if (e72_fw_check(e72_code_checks, sizeof(e72_code_checks) / sizeof(e72_code_checks[0])))
+		return 2;
+#endif
+	image(argv[1], FW("1fd50000.bin", "17d50000.bin"), DATA, DATA_SIZE);
+	image(argv[1], FW("1ffe0000.bin", "17fe0000.bin"), SECURE, SECURE_SIZE);
 	if (((uint8_t *)(uintptr_t)SCHED)[2] != 0x2f) {
 		fprintf(stderr, "snapshot not idle (current task %02x)\n", ((uint8_t *)(uintptr_t)SCHED)[2]);
 		return 1;
@@ -1571,7 +1605,7 @@ int main(int argc, char **argv)
 	 * from these buffers, e.g. for tags still waiting to be returned */
 	if (!(argc >= 4 && !strcmp(argv[2], "--mdi")) && !sim_mode && !os_test && !sim_backend_test && !identity_test && !kasumi_test)
 		fill(argv[1], "low-10000000.bin", 0x140000, DSP_BUF, 0x80000);	/* pa 10140000 (live: the driver fills it) */
-	fill(argv[1], "1fb60000.bin", 0x130000, DSP_BUF + 0x80000, 0x50000);	/* pa 1fc90000 */
+	fill(argv[1], FW("1fb60000.bin", "17b60000.bin"), 0x130000, DSP_BUF + 0x80000, 0x50000);	/* pa 1fc90000 */
 	if (sim_mode && isi_sim_open(sim_mode >= 3 ? argv[3] : NULL, 0)) {
 		perror("SIM bridge");
 		return 1;
@@ -1601,15 +1635,24 @@ int main(int argc, char **argv)
 		fprintf(stderr, "unsupported identity reader\n");
 		return 2;
 	}
+#if FW_E72	/* debug hook not mapped on the E72 (trace flag table, soak diagnostics) */
+	if (getenv("E5RT_FW_TRACE"))
+		fprintf(stderr, "E5RT_FW_TRACE: not available on the E72, ignored\n");
+#else
 	if (getenv("E5RT_FW_TRACE") && (link || soak)) {
 		fw_trace_install(getenv("E5RT_FW_TRACE"));
 		if (soak && fw_trace)
 			atexit(fw_soak_report);
 	}
+#endif
 	if (isi_sim_active()) {
 		/* E5 SIM patch window: va c60f0000 = pa 0x100ec000 (Symbian page tables), executable */
 		region(0xc60f0000u, 0x1000);
-		fill(argv[1], "100ec000.bin", 0, 0xc60f0000u, 0x1000);
+		fill(argv[1], FW("100ec000.bin", "100db000.bin"), 0, 0xc60f0000u, 0x1000);
+#if FW_E72
+		if (e72_fw_check(e72_sim_checks, sizeof(e72_sim_checks) / sizeof(e72_sim_checks[0])))
+			return 2;
+#endif
 		isi_sim_patches();
 		if (isi_sim_map()) {
 			perror("SIM register page");
@@ -1654,6 +1697,9 @@ int main(int argc, char **argv)
 			isi_sim_attach();
 		if (os_live)
 			isi_os_timer_attach();
+#if MEAS_TAP
+		meas_tap_init();	/* E5RT_MEAS_TAP=<file|fifo>, off by default */
+#endif
 		return live(argv[3], probe_dev, probe_res, seconds, packet_device);
 	}
 	if (identity_test)
@@ -1662,7 +1708,7 @@ int main(int argc, char **argv)
 		return isi_kasumi_selftest();
 	if (soak) {
 		if (hs_trace) {	/* each cache wrapper once through its trap: counts + arguments */
-			static const uint32_t site[5] = {0xc63ec10c, 0xc63ec13e, 0xc63ec17c, 0xc63ec1ba, 0xc63ec1f8};
+			static const uint32_t site[5] = {FW(0xc63ec10c, E72_HOST_SVC_58), FW(0xc63ec13e, E72_HOST_SVC_5C), FW(0xc63ec17c, E72_HOST_SVC_60), FW(0xc63ec1ba, E72_HOST_SVC_64), FW(0xc63ec1f8, E72_HOST_SVC_68)};
 			for (unsigned i = 0; i < 5; i++)
 				((void (*)(uint32_t, uint32_t, uint32_t))(uintptr_t)(site[i] | 1))(0xc6800000u + i, 0x100u + i, 7);
 			hs_service(0);
@@ -1678,7 +1724,11 @@ int main(int argc, char **argv)
 				"mov r7, %0\n"
 				"ldr r0, =0x11111111\nldr r1, =0x22222222\nldr r2, =0x33333333\n"
 				"ldr r4, =0x44444444\nldr r5, =0x55555555\nldr r12, =0xcccccccc\n"
+#if FW_E72
+				"ldr r6, =0xc63f117b\n"	/* E72_HOST_SVC_64 | 1 */
+#else
 				"ldr r6, =0xc63ec1bb\n"
+#endif
 				"msr cpsr_f, #0xa0000000\n"	/* N and C set */
 				"blx r6\n"
 				"mrs r3, cpsr\n"

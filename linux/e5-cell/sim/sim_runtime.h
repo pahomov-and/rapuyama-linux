@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #ifndef RYISI_SIM_RUNTIME_H
 #define RYISI_SIM_RUNTIME_H
+#include "fwsel.h"	/* E5 / E72 firmware addresses: FW(e5, e72) */
 
 #include <signal.h>
 

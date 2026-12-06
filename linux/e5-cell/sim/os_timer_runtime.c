@@ -25,14 +25,14 @@
 #define POOL 240u		/* copied timer pool slots */
 #define IDS 237u		/* OS timer ids (< 0xed) */
 #define CODE_LO 0xc6300000u
-#define CODE_HI 0xc66ae000u
+#define CODE_HI FW(0xc66ae000u, E72_CODE_END)
 #define DATA_LO 0xc6800000u
 #define DATA_HI 0xc6a80000u
-#define OS_TABLE 0xc6832e8cu	/* 28-byte entries: +0x10 owner task, +0x11 flags, +0x12 state */
-#define COPIED_POOL 0xc683496cu
-#define SCHEDULER 0xc6835c3cu
-#define OS_START 0xc63ba68fu
-#define OS_STOP 0xc63ba94fu
+#define OS_TABLE FW(0xc6832e8cu, E72_OS_TABLE)	/* 28-byte entries: +0x10 owner task, +0x11 flags, +0x12 state */
+#define COPIED_POOL FW(0xc683496cu, E72_COPIED_POOL)
+#define SCHEDULER FW(0xc6835c3cu, E72_SCHED)
+#define OS_START FW(0xc63ba68fu, E72_OS_START)
+#define OS_STOP FW(0xc63ba94fu, E72_OS_STOP)
 #define ENERGY_TASK 28u
 #define WATCHDOG_ID 172u
 #define WATCHDOG_TASK 26u
@@ -40,7 +40,7 @@
 #define DSP_WATCHDOG_TASK 34u
 #define TEST_ID 29u
 #define ENERGY_ID 183u
-#define BX_LR_CALLBACK 0xc63b9d17u	/* the c6033340 helper, patched to bx lr */
+#define BX_LR_CALLBACK FW(0xc63b9d17u, (E72_C6033340_HELPER|1u))	/* the c6033340 helper, patched to bx lr */
 
 struct os_timer{uint64_t deadline,serial;uint32_t callback,arg;int active;};
 static struct os_timer timers[POOL];
@@ -137,9 +137,9 @@ static const unsigned char *os_entry(unsigned id){return (const unsigned char *)
 
 void isi_os_timer_patches(void){
 	const uintptr_t entries[][2]={
-		{0xc63bb89c,(uintptr_t)create},{0xc63bb954,(uintptr_t)cancel},
-		{0xc63bba60,(uintptr_t)remaining},{0xc63bbb9e,(uintptr_t)next_remaining},
-		{0xc63ba434,(uintptr_t)elapsed},{0xc63bb852,(uintptr_t)rebase},
+		{FW(0xc63bb89c, E72_TIMER_CREATE),(uintptr_t)create},{FW(0xc63bb954, E72_TIMER_CANCEL),(uintptr_t)cancel},
+		{FW(0xc63bba60, E72_TIMER_REMAINING),(uintptr_t)remaining},{FW(0xc63bbb9e, E72_TIMER_NEXT_REMAINING),(uintptr_t)next_remaining},
+		{FW(0xc63ba434, E72_OS_ELAPSED),(uintptr_t)elapsed},{FW(0xc63bb852, E72_OS_REBASE),(uintptr_t)rebase},
 	};
 	for(unsigned i=0;i<sizeof(entries)/sizeof(entries[0]);i++){isi_thumb_redirect((void *)entries[i][0],entries[i][1]);}
 }
@@ -158,8 +158,8 @@ int isi_os_timer_selftest(void){
 		start(TEST_ID,ticks+1);
 		if(advance((ticks+1)*5000)!=1 || *state!=3){fprintf(stderr,"rearm %u\n",ticks);return 1;}
 	}
-	uint32_t (*arm)(uint32_t,uint32_t,uint32_t)=(void *)0xc63bb89d;
-	uint32_t (*left)(uint32_t)=(void *)0xc63bba61,(*remove)(uint32_t)=(void *)0xc63bb955;
+	uint32_t (*arm)(uint32_t,uint32_t,uint32_t)=(void *)FW(0xc63bb89d, (E72_TIMER_CREATE|1u));
+	uint32_t (*left)(uint32_t)=(void *)FW(0xc63bba61, (E72_TIMER_REMAINING|1u)),(*remove)(uint32_t)=(void *)FW(0xc63bb955, (E72_TIMER_CANCEL|1u));
 	uint32_t handles[POOL];
 	for(unsigned i=0;i<POOL;i++){
 		handles[i]=arm(1000000+i,BX_LR_CALLBACK,0);
@@ -185,7 +185,7 @@ void isi_os_timer_attach(void){
 	const char *t=getenv("E5RT_OS_TRACE");trace=t && !strcmp(t,"1");
 	live_clock=1;sync_clock();baseline=now;unsigned copied=adopt();
 	uint32_t config=*(uint32_t *)(uintptr_t)(SCHEDULER+0x20);
-	if(config<CODE_LO || config>CODE_HI-48*16 || *(uint32_t *)(uintptr_t)(config+ENERGY_TASK*16)!=0xc6329389 || *(uint32_t *)(uintptr_t)(config+WATCHDOG_TASK*16)!=0xc63ca065 || *(uint32_t *)(uintptr_t)(config+DSP_WATCHDOG_TASK*16)!=0xc63c8b75){invalid("unsupported task ownership");}
+	if(config<CODE_LO || config>CODE_HI-48*16 || *(uint32_t *)(uintptr_t)(config+ENERGY_TASK*16)!=FW(0xc6329389, E72_TASK28_ENTRY) || *(uint32_t *)(uintptr_t)(config+WATCHDOG_TASK*16)!=FW(0xc63ca065, E72_TASK26_ENTRY) || *(uint32_t *)(uintptr_t)(config+DSP_WATCHDOG_TASK*16)!=FW(0xc63c8b75, E72_TASK34_ENTRY)){invalid("unsupported task ownership");}
 	uint32_t (*stop)(uint32_t)=(void *)OS_STOP;unsigned energy=0,watchdogs=0;
 	for(unsigned i=0;i<IDS;i++){
 		const unsigned char *entry=os_entry(i);
