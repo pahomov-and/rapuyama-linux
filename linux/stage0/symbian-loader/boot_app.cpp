@@ -29,7 +29,9 @@ _LIT(KZImage, "E:\\Image");
 #else
 _LIT(KZImage, "E:\\zImage");
 #endif
-#if defined(RB_3G)
+#if defined(RB_E72)
+_LIT(KDtb, "E:\\e72.dtb");	// E72 (128 MB): own dtb, see linux/boot/e72.dts
+#elif defined(RB_3G)
 _LIT(KDtb, "E:\\e5-3g.dtb");	// 3GLinuxE5: e5.dtb + e5.mobile=1 on the bootargs
 #elif defined(RB_E5)
 _LIT(KDtb, "E:\\e5.dtb");
@@ -38,7 +40,12 @@ _LIT(KDtb, "E:\\e6.dtb");
 #endif
 
 const TUint32 KZOff=0x00008000; // TEXT_OFFSET
-#ifdef RB_IMAGE_BOOT
+#if defined(RB_IMAGE_BOOT) && defined(RB_E72)
+// E72 (128 MB): a free 32 mb block below the ram log is rare ("no free ram
+// block -4"), the E72 Image ends at chunk+0xccd000 -> 16 mb, dtb at +15 mb
+const TUint32 KDtbOff=0x00f00000;
+const TUint32 KChunkSz=0x01000000;
+#elif defined(RB_IMAGE_BOOT)
 // the Image runs in place up to ~chunk+0x1690000 (_end), the dtb right after
 // the kernel keeps it reserved. 32 mb so the chunk can sit high enough
 const TUint32 KDtbOff=0x01f00000;
@@ -402,6 +409,9 @@ GLDEF_C TInt E32Main(){
 		FSCLOSE(); return KErrGeneral;
 	}
 	L(_L8("boot: started\n"));
+#ifdef RB_E72
+	User::InfoPrint(_L("LinuxE72 v3b"));
+#endif
 
 #ifdef RB_IMAGE_BOOT
 	TInt check=CheckBootFile(KZImage, KDtbOff-KZOff);
@@ -561,12 +571,15 @@ GLDEF_C TInt E32Main(){
 	// E5 handoff block for the PA_SWD bridge (phase A: only saved, linux does
 	// not use it yet). failure is logged, the boot goes on
 	{
-		TBuf8<44> ib;
+		TBuf8<56> ib;
 		TInt ir=dev.SaveIsah(ib);
 		const TUint32* iw=(const TUint32*)ib.Ptr();
-		if(ir==KErrNone && ib.Length()==44){
+		if(ir==KErrNone && ib.Length()>=44){
 			Lf(_L8("isah=0 ttbr0=%08x ttbr1=%08x ttbcr=%08x\n"), iw[0], iw[1], iw[2]);
 			for(TInt i=0; i<8; ++i){Lf(_L8("isah l1[%d]=%08x\n"), i, iw[3+i]);}
+#ifdef RB_E72
+			if(ib.Length()>=56){Lf(_L8("l2 id=%08x ctrl=%08x aux=%08x\n"), iw[11], iw[12], iw[13]);}
+#endif
 		}else{
 			Lf(_L8("isah=%d len=%d\n"), ir, ib.Length());
 		}
@@ -580,6 +593,16 @@ GLDEF_C TInt E32Main(){
 #endif
 	L(_L8("about-to-Boot (one-way)\n"));
 	gLog.Close(); FSCLOSE();
-	dev.Boot(KZOff, KDtbOff, 0xFFFFFFFFu, 0); // never returns
+	TInt rb=dev.Boot(KZOff, KDtbOff, 0xFFFFFFFFu, 0); // returns only on error
+#ifdef RB_E72
+	// the handoff came back: say so instead of quitting silently
+	if(gFs.Connect()==KErrNone && gLog.Open(gFs, KLog, EFileWrite)==KErrNone){
+		TInt end=0; gLog.Seek(ESeekEnd, end);
+		Lf(_L8("Boot returned %d\n"), rb);
+		gLog.Close();
+	}
+	Fail(_L("handoff failed"), rb);
+#endif
+	(void)rb;
 	return KErrNone;
 }
