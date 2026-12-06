@@ -1,0 +1,118 @@
+**English** | [Українська](hw-map.uk.md)
+
+# Nokia E72 hardware map
+
+Target: **RM-530**, Symbian 9.3 / S60 3.2, application ROM 081.003, modem firmware (ISASW) 091.003, which
+passes all 88 byte checks of NathansLab's map for 091.004. SoC RapuYama, CPU ARM1176JZF-S (MIDR
+`0x410fb764`), 128 MB RAM from `0x10000000`.
+
+Everything here was used by a working Linux on the phone (the driver named in the table) or read from a
+RAM dump of the running Symbian (`e72dump`, 128 MB from phys `0x10000000`, not distributable). The
+device trees are in [e72-kernel](https://github.com/pahomov-and/e72-kernel) `arch/arm/boot/dts/nokia/`;
+the system around them in [e72-linux](https://github.com/pahomov-and/e72-linux). Addresses are physical
+unless marked `V:` (Symbian kernel virtual).
+
+## Memory
+
+| Range | What |
+|---|---|
+| `0x10000000` | Symbian's L1 page table at the handoff (the loader reads it) |
+| `0x10140000` + `0x80000` | DSP buffer window (DSP address = phys − `0x10000000`); the PCM ring is in it |
+| `0x11600000`–`0x17000000` | Linux RAM (`memory@11600000`) |
+| `0x17000000` | RAM console of the loader (`RB_LOGPHYS`) |
+| `0x17b60000` + `0x180000` | modem top region, holds DSP pool 2 at `0x17c90000` (`0x50000`) |
+| `0x17d50000` + `0x280000` | modem firmware data (V `0xc6800000`) |
+| `0x17fe0000` + `0x10000` | modem: secure message pool |
+| `0x10480000` | modem firmware code (V `0xc6300000`) |
+| `0x30003ce0` | SRAM: MDI rings to the DSP (`nokia,e5-mdi`) |
+
+## SoC blocks
+
+| Base | Block | Linux | State |
+|---|---|---|---|
+| `0x20400000` (+ `0x20033400`) | interrupt controller, 421 lines | `nokia,rapuyama-intc` | works |
+| `0x20500000` | L2 cache (L220) | `arm,l220-cache` | works |
+| `0x20040180` + `0x20033350` | system tick (IRQ 35), 32 kHz counter | `nokia,rapuyama-e5-timer` | works |
+| `0x20032f00` (+ `0x20020804`) | clock generator (CGC): gates, PLLs | `nokia,rapuyama-cgc` | works; gate `0x22` = ACodec (audio) |
+| `0x20032600`, `0x20033000` | CPU clock: PLL0 word `0x20032604` = `(M << 5) \| N`, f = 38.4 MHz × M / (N + 1); 192 MHz alternate source | `nokia,rapuyama-cpufreq` | 192 / 450 / 597 MHz at run time |
+| `0x20025800`, `0x20024800` | display (RFBI + graphics controller, IRQ 146), 320 × 240 | `nokia,rapuyama-e5-rfbi` | works |
+| `0x20031900` (+ `0x20033400`) | GPIO, 5 banks; keypad matrix | `nokia,rapuyama-gpio`, `-e5-keypad` | works |
+| `0x20032800` | MMC, SD card (IRQ 173) | `nokia,rapuyama-mmc` | works |
+| `0x20038800` | USB, MUSB (IRQs 183, 215) | `nokia,rapuyama-musb` | gadget works |
+| `0x20040780` | DMA (IRQs 1–5) | `nokia,rapuyama-gdma` | works |
+| `0x20020600` | SPI 2 → WLAN TI WL1251 | `nokia,rapuyama-e5-spi`, `ti,wl1251` | works |
+| `0x20030700` (+ `0x200336c4` …) | CBUS to the PMIC (Gazoo), SoC watchdog | `nokia,rapuyama-wdt` | works |
+| `0x20032200` | I2C 0 (IRQ 150) | `nokia,rapuyama-i2c` | works |
+| `0x20032500` | I2C 3, high speed | `nokia,rapuyama-hs-i2c` | works |
+| `0x20038300` | SIM interface (IRQs 177–182) | `nokia,e5-sim-bridge` | works (modem runtime) |
+| `0x20040280` | doorbells to the DSP (MDI) | `nokia,e5-mdi` | works |
+
+## I2C devices
+
+| Bus, address | Chip | Linux | Notes |
+|---|---|---|---|
+| I2C 0, `0x33` | Avago ADBS-A320 optical trackpad | userspace (e72shell, `/dev/i2c-0`) | RESET GPIO 14, SHUTDOWN 13, MOTION 15 (IRQ 331) |
+| I2C 0, `0x1d` | ST LIS302DL accelerometer (`WHO_AM_I` `0x3b`) | `st,lis302dl` (IIO) | interrupt line not identified (see Interrupts) |
+| I2C 0, `0x0f` | AKM AK8974 magnetometer (`WIA` `0x48`) | `asahi-kasei,ak8974` (IIO) | no interrupt bound by Symbian |
+| I2C 3, `0x29` | TAOS TSL2563 ambient light | `amstaos,tsl2563` | |
+| I2C 3, `0x6b` | TI bq24151 charger | `ti,bq24151` | Symbian leaves it in high impedance: clear it before charging |
+
+The modem firmware's own I2C requests are refused by the runtime: the charger bus belongs to Linux.
+
+## Keypad
+
+Rows (GPIO) 26 119 35 24 120 121 38 36, columns 61 60 59 58 62 57 56. Row interrupts go through the GPIO
+enable register.
+
+## Interrupts
+
+Symbian's table of handlers is at `V:0xc8001f50`, as on the E5: 421 entries {argument, handler}, default
+handler `0x800b1c08`.
+
+- **GPIO → IRQ** as in the E5 map: the egpio handler `0x800a6fdc` gets the GPIO number. Bound on the E72:
+  GPIO 15 → 331, 20–22 → 336–338, 24–26 → 340–342, 35/36/38 → 351/352/354, 66 → 382 (316 + n),
+  119–122 → 303–306 (184 + n). Of these, 24 26 35 36 38 119 120 121 are keypad rows and 15 is the
+  trackpad's MOTION; 20, 21, 22, 25, 66 and 122 are left (the accelerometer's line is probably one of them).
+- Other Symbian bindings: 30 ISA kernel interface, 35 system tick, 99–101 Bluetooth UART, 128–130 SPI 3,
+  146 display, 150 I2C 0, 173 MMC, 184–186 SPI 1, 191–193 SPI 2 (WLAN), 202 multimedia,
+  276/277 power, 417–420 DMA.
+- The modem firmware binds 21 lines itself: 19/21/23 MDI rx/tx/event and 177–182 SIM (served by the
+  modem runtime under Linux), and 26, 32, 33, 36, 102, 105, 125–127, 153, 211, 246, 275, 288, 289
+  (firmware timers, SPI/DMA-side counters at `0x2003042c`/`0x20030520`, GPIO banks; not served under
+  Linux, and registration, GPRS and sound work without them).
+
+## PMIC ADC (Gazoo)
+
+| Channel | Value at rest | What |
+|---|---|---|
+| 2 | ~291 | battery NTC (the modem firmware reads only this one) |
+| 7 | ~232 | probably another NTC (board or PA): falls with load, not proven |
+| 8 | 430–457 | battery voltage |
+| 9 | ~258 | charger voltage (USB) |
+
+There is no CPU temperature sensor; Symbian's `thermalsensor.dll` reads the battery NTC.
+
+## Modem and sound
+
+- The modem firmware runs under Linux in a userspace runtime (`linux/e5-cell`, e72rt). It talks to the DSP
+  through the MDI rings and doorbells, to Linux through ISI/Phonet. It reaches Symbian only through 21 host
+  wrappers; 5 of them are cache maintenance (only InvalidateDCache is used).
+- Before the handoff the loader turns the radio off (MTC_STATE_REQ RF_INACTIVE): the DSP is idle then.
+- Sound: the DSP plays a PCM ring that it allocated when Symbian sent `0x30` once at boot (a second one
+  faults the DSP). The table of its buffers is in `aamdaifdriver.ldd`'s `DMdaifDevice` (vtable
+  `0x802dff50`, `+52` = 1, `+56` → {size, DSP address, 0} × 4); buffer 0 = `0x176c54` + `0xf000` on the
+  phones seen so far. The ACodec clock (CGC gate `0x22`) must be on.
+
+## WLAN files
+
+TI WL1251, firmware "Rev 4.0.4.12.12" (200460 bytes, CRC32 `0x38a5a30d`, the same as the E5's), nvs 729
+bytes. In the ROM they are in `wlanhwinit.dll` (demand-paged on the E72, another build than the E5's), the
+phone's MAC comes from the modem. None of them may be redistributed.
+
+## Unresolved
+
+- The DSP fault 0x12 when a downlink TBF is added to a running uplink TBF (EGPRS), and 0x23 once in idle:
+  the DSP stops passing blocks and resets ~0.55 s after the reconfiguration. Messages, timing, buffers and
+  shared memory look the same as in the successful cases.
+- Headphones, microphone, in-call audio; Bluetooth (BC02 on UART at `0x20025a00`, IRQs 99–101); camera
+  (`0x20034000`, IRQ 201); FM radio.
