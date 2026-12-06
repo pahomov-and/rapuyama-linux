@@ -475,8 +475,10 @@ static void Calibrate(RRunBlob& aDev){
 
 #ifdef RB_AUTOSTART
 // Boot policy at power-on (e72-linux). The startup list item [e1000072].rsc makes Symbian's starter run
-// this exe at every boot. Who started the process tells the two apart: from the menu it is the
-// application architecture server (AppArc, SID 10003a3f); any other creator counts as the start at boot.
+// this exe at every boot. Who started the process tells the two apart (phone-tested on the E72,
+// 2026-12-07): at boot the creator is the starter, SID 100059c9 (101f875a, the owner of the startup list
+// folder private\101f875a\import, is accepted too); from the menu it is the menu app, 101f4cd2 (not
+// AppArc 10003a3f). Any creator other than the starter is a start by hand.
 // Then:
 //   E:\linux\autoboot-once  deleted, Linux boots without a question. For unattended test loops: a Linux
 //                           that fails to come up resets the phone into Symbian, which then stays there.
@@ -491,7 +493,7 @@ _LIT(KAutoBoot, "E:\\linux\\autoboot");
 _LIT(KAutoLog, "E:\\linux\\autoboot.log");
 _LIT(KStartupItem, "C:\\private\\101f875a\\import\\[e1000072].rsc");
 _LIT(KStartupItemOwn, "C:\\private\\e1000072\\autostart.rsc");
-const TUint32 KSidAppArc=0x10003a3f;
+const TUint32 KSidStarter=0x100059c9, KSidStartupList=0x101f875a;
 
 static void AutoLog(TRefByValue<const TDesC8> aFmt, ...){
 	VA_LIST l;
@@ -574,7 +576,7 @@ static TBool AutoStart(){
 	TUint32 creator=User::CreatorSecureId().iId;
 	TBool item=Exists(KStartupItem), own=Exists(KStartupItemOwn);
 	AutoLog(_L8("tick=%u creator=%08x startup item %d own copy %d\n"), tick, creator, item, own);
-	if(creator==KSidAppArc){   // from the menu
+	if(creator!=KSidStarter && creator!=KSidStartupList){   // by hand: from the menu
 		if(!item && own){AutoLog(_L8("  startup item copied: %d\n"), StartupItemCopy());}
 		return ETrue;
 	}
