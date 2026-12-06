@@ -22,6 +22,7 @@
 #include "thumb_mmio.h"
 #include "thumb_redirect.h"
 #include "fw_entry.h"
+#include "e72rr.h"
 
 static int device=-1;
 static uint32_t handlers[6],enabled,sim_owner,sim_transaction,completion_event,fsm_event;
@@ -43,12 +44,14 @@ static struct{
 	int tx_event,rx_event;
 	unsigned int voltage_count;uint32_t voltage_values[4];
 } peer;
-static _Noreturn void fatal(const char *what){fprintf(stderr,"SIM: %s, errno=%d\n",what,errno);_exit(122);}
+static _Noreturn void fatal(const char *what){fprintf(stderr,"SIM: %s, errno=%d\n",what,errno);e72rr_end(RR_END_EXIT,122);_exit(122);}
 int isi_sim_active(void){return device!=-1;}
-static uint64_t now_us(void){
-	struct timespec time;
-	if(clock_gettime(CLOCK_MONOTONIC,&time)){fatal("clock");}
-	return (uint64_t)time.tv_sec*1000000+time.tv_nsec/1000;
+/* e72-linux: every read is recorded by call site (e72rr.h): the counters and the HAL timers the
+   firmware sees come from here */
+static uint64_t now_us(unsigned int site){
+	uint64_t time;
+	if(e72rr_clock(site,&time)){fatal("clock");}
+	return time;
 }
 
 static uint64_t clock_epoch;
@@ -62,15 +65,17 @@ static void counter(uint64_t time){
 }
 static void delay(uint32_t microseconds){
 	if(microseconds>1000000){fatal("invalid delay");}
-	uint64_t end=now_us()+microseconds;
-	uint64_t time;
-	do{time=now_us();counter(time);}while(time<end);
+	uint64_t end=now_us(RR_S_CLK_DELAY)+microseconds;
+	/* e72-linux: the firmware is blocked in here and only sees the first counter value (it may set
+	   clock_epoch) and the last one: those two reads are recorded, not the busy loop's */
+	uint64_t time=now_us(RR_S_CLK_DELAY_FIRST);counter(time);
+	if(time<end){if(e72rr_clock_until(RR_S_CLK_DELAY_END,end,&time)){fatal("clock");}counter(time);}
 }
 struct sim_timer{uint64_t deadline;uint32_t callback,period;};
 static struct sim_timer timers[32];
 static unsigned int timer_fires;
 static void timer_report(void){
-	fprintf(stderr,"SIM timers: fires=%u enabled=%02x now=%llu\n",timer_fires,enabled,(unsigned long long)now_us());
+	fprintf(stderr,"SIM timers: fires=%u enabled=%02x now=%llu\n",timer_fires,enabled,(unsigned long long)now_us(RR_S_CLK_SIM_DIAG));
 	for(unsigned int i=0;i<32;i++){
 		if(timers[i].deadline){fprintf(stderr,"SIM timer %u: callback=%08x period=%u deadline=%llu\n",i,timers[i].callback,timers[i].period,(unsigned long long)timers[i].deadline);}
 	}
@@ -82,7 +87,7 @@ static uint64_t sim_timer_create(uint32_t callback,uint32_t repeat,uint32_t micr
 	if(!firmware_code(callback) || repeat>1 || !microseconds || microseconds>1000000){fatal("invalid HAL timer");}
 	for(unsigned int i=0;i<32;i++){
 		if(!timers[i].deadline){
-			timers[i]=(struct sim_timer){now_us()+microseconds,callback,repeat ? microseconds : 0};
+			timers[i]=(struct sim_timer){now_us(RR_S_CLK_HAL_CREATE)+microseconds,callback,repeat ? microseconds : 0};
 			sim_event(3,callback,microseconds);
 			return (uint64_t)callback<<32|i;
 		}
@@ -97,23 +102,23 @@ static uint32_t sim_timer_cancel(uint32_t handle){
 }
 static uint32_t sim_timer_remaining(uint32_t handle){
 	handle&=255;if(handle>=32){fatal("invalid HAL timer handle");}
-	uint64_t now=now_us(),end=timers[handle].deadline;
+	uint64_t now=now_us(RR_S_CLK_HAL_REMAINING),end=timers[handle].deadline;
 	return end>now ? end-now : 0;
 }
 static void timer_service(void){
-	uint64_t now=now_us();counter(now);
+	uint64_t now=now_us(RR_S_CLK_HAL_SERVICE);counter(now);
 	for(unsigned int i=0;i<32;i++){
 		struct sim_timer *timer=&timers[i];
 		if(timer->deadline && timer->deadline<=now){
 			uint32_t callback=timer->callback;
 			sim_event(4,timer->callback,0);
-			timer->deadline=timer->period ? now+timer->period : 0;timer_fires++;fw_enter0(callback);now=now_us();counter(now);
+			timer->deadline=timer->period ? now+timer->period : 0;timer_fires++;fw_enter0(callback);now=now_us(RR_S_CLK_HAL_FIRED);counter(now);
 		}
 	}
 }
 
 static unsigned int timer_wait(void){
-	uint64_t now=now_us(),wait=100000;
+	uint64_t now=now_us(RR_S_CLK_HAL_WAIT),wait=100000;
 	for(unsigned int i=0;i<32;i++){
 		if(timers[i].deadline){
 			uint64_t remaining=timers[i].deadline>now ? timers[i].deadline-now : 0;
@@ -144,11 +149,11 @@ int isi_sim_open(const char *path,int embedded){
 		if(rx){unsigned int b,n=0;while(n<sizeof(peer.rx) && sscanf(rx+2*n,"%2x",&b)==1){peer.rx[n++]=b;}peer.rx_length=n;}
 		return 0;
 	}
-	device=open(path,O_RDWR|O_NONBLOCK|O_CLOEXEC);
+	device=e72rr_open(RR_S_OPEN_SIM,path,O_RDWR|O_NONBLOCK|O_CLOEXEC);	/* e72-linux: recorded (e72rr.h) */
 	if(device<0){return -1;}
 	if(embedded){
 		struct isi_sim_adc probe={19,0};
-		if(ioctl(device,ISI_SIM_ADC,&probe)!=-1 || errno!=EINVAL){close(device);device=-1;errno=EPROTONOSUPPORT;return -1;}
+		if(e72rr_ioctl(RR_S_SIM_PROBE,device,ISI_SIM_ADC,&probe)!=-1 || errno!=EINVAL){e72rr_close(device);device=-1;errno=EPROTONOSUPPORT;return -1;}
 	}
 	return 0;
 }
@@ -157,8 +162,9 @@ int isi_sim_map(void){
 	return mmap((void *)0xc6038000,4096,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0)==MAP_FAILED ? -1 : 0;
 }
 
-static int reg_io(struct isi_sim_reg *request){
-	if(device>=0){return ioctl(device,ISI_SIM_REG,request);}
+/* e72-linux: site = the recorder's call site; pc = the firmware instruction for RR_S_SIM_TRAP */
+static int reg_io(unsigned int site,uint32_t pc,struct isi_sim_reg *request){
+	if(device>=0){return site==RR_S_SIM_TRAP ? e72rr_sim_mmio(device,pc,request) : e72rr_ioctl(site,device,ISI_SIM_REG,request);}
 	if(request->offset>=48 || request->size>4 || !request->size){errno=EINVAL;return -1;}
 	if(request->write){
 		if(request->offset==0x20){
@@ -179,8 +185,8 @@ static int reg_io(struct isi_sim_reg *request){
 	return 0;
 }
 
-static int pmic_io(struct isi_sim_pmic *request){
-	if(device>=0){return ioctl(device,ISI_SIM_PMIC,request);}
+static int pmic_io(unsigned int site,struct isi_sim_pmic *request){
+	if(device>=0){return e72rr_ioctl(site,device,ISI_SIM_PMIC,request);}
 	/* embedded: reads are unrestricted, like the bridge (rapuyama_sim.c allowlists writes only) */
 	if(!(embedded_mode && !request->write && request->device>=1 && request->device<=2 && request->reg<0x20) && !((request->device==2 && (request->reg==3 || ((reset_mode || embedded_mode) && request->reg==1))) || (request->device==1 && (request->reg==0x1c || request->reg==0x1d || ((cycle_mode || embedded_mode) && request->reg==0x1e))))){errno=EPERM;return -1;}
 	if(request->write){
@@ -196,15 +202,15 @@ static int pmic_io(struct isi_sim_pmic *request){
 
 static uint32_t pmic_raw(uint32_t dev,uint32_t reg){
 	struct isi_sim_pmic request={dev,reg,0,0};
-	if(pmic_io(&request)){fprintf(stderr,"SIM PMIC read dev%u reg%02x\n",dev,reg);fatal("PMIC read");}
+	if(pmic_io(reg==3 ? RR_S_PMIC_GAZOO_MASK : RR_S_PMIC_GAZOO_PENDING,&request)){fprintf(stderr,"SIM PMIC read dev%u reg%02x\n",dev,reg);fatal("PMIC read");}
 	return request.value&0xffff;
 }
 /* SIM-relevant firmware PMIC accesses for E5RT_SIM_TRACE: Gazoo pending/mask, SIM supply */
 static int pmic_sim_reg(uint32_t dev,uint32_t reg){return (dev==2 && (reg==1 || reg==3)) || (dev==1 && reg>=0x1c && reg<=0x1e);}
 static uint32_t pmic_read(uint32_t dev,uint32_t reg,uint32_t bits){
 	if(bits>15){fatal("invalid PMIC width");}
-	struct isi_sim_pmic request={dev,reg,0,0};
-	if(pmic_io(&request)){fprintf(stderr,"SIM PMIC read dev%u reg%02x caller=%p\n",dev,reg,__builtin_return_address(0));fatal("PMIC read");}
+	struct isi_sim_pmic request={dev,reg,0,0};	/* e72-linux: caller = the firmware's (the veneer's return address is ours) */
+	if(pmic_io(RR_S_PMIC_READ,&request)){fprintf(stderr,"SIM PMIC read dev%u reg%02x caller=%08x\n",dev,reg,FW_HOOK_CALLER());fatal("PMIC read");}
 	if(pmic_sim_reg(dev,reg)){sim_event(8,dev<<8|reg,request.value);}
 	return request.value&((1U<<(bits+1))-1);
 }
@@ -225,7 +231,7 @@ static uint32_t pmic_write(uint32_t dev,uint32_t reg,uint32_t bits,uint32_t valu
 	}
 	struct isi_sim_pmic request={dev,reg,value&((1U<<(bits+1))-1),1};
 	if(pmic_sim_reg(dev,reg)){sim_event(8,1U<<16|dev<<8|reg,request.value);}
-	if(pmic_io(&request)){fprintf(stderr,"SIM PMIC write dev%u reg%02x value%04x caller=%p\n",dev,reg,value,__builtin_return_address(0));fatal("PMIC write");}
+	if(pmic_io(RR_S_PMIC_WRITE,&request)){fprintf(stderr,"SIM PMIC write dev%u reg%02x value%04x caller=%08x\n",dev,reg,value,FW_HOOK_CALLER());fatal("PMIC write");}
 	return 1;
 }
 static const unsigned char adc_channels[]={255,2,255,255,10,4,1,255,255,3,9,8,255,5,12,255,255,255,255,6,7,11,13,0,9,15,16,17,18};
@@ -234,7 +240,7 @@ static uint32_t adc_read(uint32_t channel){
 	unsigned hardware=adc_channels[channel];
 	if(hardware==255){return 0;}
 	struct isi_sim_adc request={hardware,0};
-	if(device>=0){if(ioctl(device,ISI_SIM_ADC,&request)){fatal("Linux ADC read");}}
+	if(device>=0){if(e72rr_ioctl(RR_S_ADC,device,ISI_SIM_ADC,&request)){fatal("Linux ADC read");}}
 	else{request.value=peer.adc[hardware];}
 	if(request.value>1023){fatal("invalid Linux ADC sample");}
 	return request.value;
@@ -253,7 +259,7 @@ static uint32_t irq_register(uint32_t number,uint32_t handler){
 	if(!((handler>=0xc6300000 && handler<FW(0xc66ae000, E72_CODE_END)) || (handler>=0xc60f0000 && handler<FW(0xc60f0db8, E72_SIM_PATCH_END)))){fatal("invalid IRQ callback");}
 	handlers[index]=handler;return 0;
 }
-static void irq_control(uint32_t number,int enable){
+static void irq_site(unsigned int site,uint32_t number,int enable){
 
 	if(mdi_irq(number)){return;}
 	unsigned int index=irq_index(number);
@@ -261,12 +267,13 @@ static void irq_control(uint32_t number,int enable){
 	sim_event(2,number,enable);
 	if(device>=0){
 		struct isi_sim_irq request={number,enable};
-		if(ioctl(device,ISI_SIM_IRQ,&request)){fatal("IRQ control");}
+		if(e72rr_ioctl(site,device,ISI_SIM_IRQ,&request)){fatal("IRQ control");}
 	}else if(enable){
 		if(number==0xb6 && peer.tx_count+1==peer.tx_length && !peer.tx_event){peer.pending|=1U<<index;peer.tx_event=1;}
 		if(number==0xb4 && peer.tx_count==peer.tx_length && peer.rx_count<peer.rx_length){peer.pending|=1U<<index;peer.rx_event=1;}
 	}
 }
+static void irq_control(uint32_t number,int enable){irq_site(RR_S_IRQ,number,enable);}
 static void irq_enable(uint32_t number){irq_control(number,1);}
 static void irq_disable(uint32_t number){irq_control(number,0);}
 
@@ -286,10 +293,10 @@ void isi_sim_patches(void){
 	patch(FW(0xc63ec534, E72_ADC_READ),(uintptr_t)adc_read,0);
 	patch(FW(0xc63ec6b0, E72_PMIC_READ),(uintptr_t)pmic_read,0);patch(FW(0xc63ec64a, E72_PMIC_WRITE),(uintptr_t)pmic_write,0);
 	patch(FW(0xc63ebf44, E72_HOST_IRQ_BIND),(uintptr_t)sim_irq_bind,0);
-	patch(FW(0xc63d83e8, E72_IRQ_REGISTER),(uintptr_t)irq_register,0);patch(FW(0xc63d8442, E72_IRQ_ENABLE),(uintptr_t)irq_enable,0);patch(FW(0xc63d8460, E72_IRQ_DISABLE),(uintptr_t)irq_disable,0);	/* E5: enable writes INTC +0xc, disable +0x10 */
-	patch(FW(0xc63d7ace, E72_DELAY),(uintptr_t)delay,0);
+	patch(FW(0xc63d83e8, E72_IRQ_REGISTER),(uintptr_t)irq_register,0);patch(FW(0xc63d8442, E72_IRQ_ENABLE),(uintptr_t)irq_enable,ISI_HOOK_VOID);patch(FW(0xc63d8460, E72_IRQ_DISABLE),(uintptr_t)irq_disable,ISI_HOOK_VOID);	/* E5: enable writes INTC +0xc, disable +0x10 */
+	patch(FW(0xc63d7ace, E72_DELAY),(uintptr_t)delay,ISI_HOOK_VOID);
 	patch(FW(0xc63d6ec0, E72_SIM_TIMER_CREATE),(uintptr_t)sim_timer_create,ISI_HOOK_R1);patch(FW(0xc63d6fba, E72_SIM_TIMER_CANCEL),(uintptr_t)sim_timer_cancel,0);patch(FW(0xc63d7084, E72_SIM_TIMER_REMAINING),(uintptr_t)sim_timer_remaining,0);	/* create: r0:r1 */
-	if(!embedded_mode){patch(FW(0xc638bfa0, E72_SIM_OWNER_DONE),(uintptr_t)owner_complete,0);patch(FW(0xc638c270, E72_SIM_TXN_DONE),(uintptr_t)transaction_complete,0);}
+	if(!embedded_mode){patch(FW(0xc638bfa0, E72_SIM_OWNER_DONE),(uintptr_t)owner_complete,ISI_HOOK_VOID);patch(FW(0xc638c270, E72_SIM_TXN_DONE),(uintptr_t)transaction_complete,ISI_HOOK_VOID);}
 }
 
 /* E5RT_SIM_TRACE=1: card traffic summary, no data bytes (IMSI, RAND/AUTN stay out of logs):
@@ -304,7 +311,7 @@ static struct{int open,tx;unsigned int len,seen;uint8_t head[5],tail[2];uint32_t
 static void sim_event(uint8_t kind,uint32_t value,uint32_t len){
 	if(!apdu_trace || runs_head-runs_tail>=256){return;}
 	typeof(runs[0]) *r=&runs[runs_head%256];
-	r->kind=kind;r->value=value;r->len=len;r->ms=(uint32_t)(now_us()/1000);
+	r->kind=kind;r->value=value;r->len=len;r->ms=(uint32_t)(now_us(RR_S_CLK_SIM_EVENT)/1000);
 	runs_head++;
 }
 static void run_close(void){
@@ -317,7 +324,7 @@ static void run_close(void){
 }
 static void run_byte(int tx,uint8_t byte){
 	if(run.open && run.tx!=tx){run_close();}
-	if(!run.open){run.open=1;run.tx=tx;run.len=0;run.ms=(uint32_t)(now_us()/1000);}
+	if(!run.open){run.open=1;run.tx=tx;run.len=0;run.ms=(uint32_t)(now_us(RR_S_CLK_SIM_EVENT)/1000);}
 	if(run.len<5){run.head[run.len]=byte;}
 	run.tail[0]=run.tail[1];run.tail[1]=byte;run.len++;
 }
@@ -329,7 +336,7 @@ static void apdu_trace_flush(void){
 	run.seen=run.len;
 	if(embedded_context && word(embedded_context+0x30)!=traced_state){
 		traced_state=word(embedded_context+0x30);
-		fprintf(stderr,"sim %u state %u (+40 %u +44 %u +4c %u +50 %u)\n",(uint32_t)(now_us()/1000),traced_state,
+		fprintf(stderr,"sim %u state %u (+40 %u +44 %u +4c %u +50 %u)\n",(uint32_t)(now_us(RR_S_CLK_SIM_EVENT)/1000),traced_state,
 			word(embedded_context+0x40),word(embedded_context+0x44),word(embedded_context+0x4c),word(embedded_context+0x50));
 	}
 	while(runs_tail!=runs_head){
@@ -368,7 +375,7 @@ int isi_sim_fault(siginfo_t *info,void *context){
 	if(!isi_thumb_mmio(*(uint16_t *)pc,regs,&access) || access.address!=address){fatal("unsupported MMIO instruction");}
 	struct isi_sim_reg request={access.address-0xc6038300,access.size,access.value,access.write};
 	last_pc=pc;access_count++;last_access=request;
-	if(reg_io(&request)){
+	if(reg_io(RR_S_SIM_TRAP,pc,&request)){
 		fprintf(stderr,"SIM MMIO: pc=%08x offset=%02x size=%u write=%u value=%08x\n",pc,request.offset,request.size,request.write,request.value);
 		fatal("register transfer");
 	}
@@ -387,7 +394,7 @@ static void hardware_snapshot(const char *stage){
 	const uint32_t offsets[]={4,8,0xc,0x10,0x14,0x28};
 	for(unsigned int i=0;i<sizeof(offsets)/sizeof(offsets[0]);i++){
 		struct isi_sim_reg request={offsets[i],offsets[i]==0x28 ? 2 : 4,0,0};
-		if(reg_io(&request)){fatal("diagnostic register read");}
+		if(reg_io(RR_S_REG_DIAG,0,&request)){fatal("diagnostic register read");}
 		fprintf(stderr," %02x=%08x",request.offset,request.value);
 	}
 	fprintf(stderr," pmic1.1c=%04x pmic1.1d=%04x pmic2.1=%04x pmic2.3=%04x enabled=%02x\n",pmic_read(1,0x1c,15),pmic_read(1,0x1d,15),pmic_read(2,1,15),pmic_read(2,3,15),enabled);
@@ -401,8 +408,8 @@ static unsigned int traced;
 static void trace_event(uint32_t what){
 	if(traced==sizeof(trace)/sizeof(trace[0])){return;}
 	struct isi_sim_reg request={0x28,2,0,0};
-	if(device>=0 && reg_io(&request)){fatal("trace FIFO read");}
-	trace[traced++]=(typeof(trace[0])){(uint32_t)now_us(),what,request.value};
+	if(device>=0 && reg_io(RR_S_REG_TRACE,0,&request)){fatal("trace FIFO read");}
+	trace[traced++]=(typeof(trace[0])){(uint32_t)now_us(RR_S_CLK_SIM_TRACE),what,request.value};
 }
 
 /* PMIC (Gazoo) SIM interrupts, as the firmware dispatcher c63ec9d2 does it: id 13..15 = mask bit
@@ -428,7 +435,7 @@ static int rx_batch_ready(uint32_t context){
 	uint32_t batch=word(context+0x50),depth=word(context+0x74);
 	if(!(enabled&(1U<<3)) || !batch || depth!=32 || batch>=depth){return 0;}
 	struct isi_sim_reg request={0x28,2,0,0};
-	if(reg_io(&request)){fatal("RX FIFO read");}
+	if(reg_io(RR_S_REG_RX_BATCH,0,&request)){fatal("RX FIFO read");}
 	uint32_t producer=request.value&255,consumer=(request.value>>8)&255;
 	if(producer>=depth || consumer>=depth){return 0;}
 	return ((producer-consumer)&(depth-1))>=batch;
@@ -456,7 +463,7 @@ void isi_sim_service(void){
 	if(device<0 || word(embedded_context+0x30)!=1){gazoo_service();}
 	uint32_t pending=0;
 	if(device>=0){
-		ssize_t count=read(device,&pending,4);
+		ssize_t count=e72rr_read(RR_S_SIM_READ,device,&pending,4);
 		if(count<0 && errno!=EAGAIN && errno!=EINTR){fatal("embedded IRQ read");}
 		if(count>=0 && count!=4){fatal("embedded IRQ size");}
 		if(word(embedded_context+0x30)==1 && rx_batch_ready(embedded_context)){pending|=1U<<3;}
@@ -465,9 +472,18 @@ void isi_sim_service(void){
 		if((pending&enabled&(1U<<i)) && handlers[i]){
 			sim_event(5,i,pending);
 			fw_enter0(handlers[i]);
-			if(enabled&(1U<<i)){irq_control(0xb1+i,1);}
+			if(enabled&(1U<<i)){irq_site(RR_S_IRQ_REENABLE,0xb1+i,1);}
 		}
 	}
+}
+/* e72-linux: the replay's checkpoint CRC (e72rr.h): HAL timers, IRQ handlers and mask */
+uint32_t isi_sim_checkpoint(uint32_t crc){
+	for(unsigned int i=0;i<32;i++){
+		const uint32_t t[4]={(uint32_t)timers[i].deadline,(uint32_t)(timers[i].deadline>>32),timers[i].callback,timers[i].period};
+		crc=e72rr_crc32(crc,t,sizeof(t));
+	}
+	crc=e72rr_crc32(crc,handlers,sizeof(handlers));
+	return e72rr_crc32(crc,&enabled,sizeof(enabled));
 }
 
 int isi_sim_backend_selftest(void){
@@ -501,8 +517,8 @@ int isi_sim_backend_selftest(void){
 }
 static void wait_transaction(uint32_t context,int reset){
 
-	uint64_t end=now_us()+(device>=0 ? 3000000 : 10000000);
-	while(word(context+0x30) && now_us()<end){
+	uint64_t end=now_us(RR_S_CLK_SIM_DIAG)+(device>=0 ? 3000000 : 10000000);
+	while(word(context+0x30) && now_us(RR_S_CLK_SIM_DIAG)<end){
 		timer_service();
 		if(gazoo_poll){gazoo_service();}
 		uint32_t pending=0;

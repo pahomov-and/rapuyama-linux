@@ -15,6 +15,7 @@
 #include <string.h>
 #include "thumb_redirect.h"
 #include "fw_entry.h"
+#include "e72rr.h"
 #include "kasumi_runtime.h"
 
 /* run fn(args[0..nargs-1]) on another stack (8-byte aligned top); args beyond 4 are passed on it */
@@ -58,7 +59,7 @@ static unsigned stack_depth(void *fn,const uint32_t *args,unsigned nargs){
 	unsigned i=0;while(i<4096 && probe_stack[i]==0x5a5aa5a5){i++;}
 	return (4096-i)*4;
 }
-static void invalid(void){fprintf(stderr,"invalid KASUMI f8 batch\n");_Exit(1);}
+static void invalid(void){fprintf(stderr,"invalid KASUMI f8 batch\n");e72rr_end(RR_END_EXIT,1);_Exit(1);}
 static int private_range(uint32_t address,uint32_t size){
 	return (address>=0xc6800000 && size<=0x280000 && address-0xc6800000<=0x280000-size) ||	/* data */
 		(address>=0xc6b00000 && size<=0x10000 && address-0xc6b00000<=0x10000-size) ||	/* secure pool */
@@ -125,10 +126,12 @@ static void thumb_bl(uint32_t site,uint32_t target){
    above stay on call_on_stack: a private stack, the same in every run) */
 static void *allocate(unsigned size){return (void *)(uintptr_t)fw_enter1(FW(0xc63c646d, E72_FW_ALLOCATE),size);}
 static void release(void *p){fw_enter1(FW(0xc63c69bf, E72_FW_RELEASE),(uintptr_t)p);}
+/* e72-linux: the recorder writes its END (e72rr.h) */
+static _Noreturn void unsupported(const char *what){fprintf(stderr,"unsupported %s\n",what);e72rr_end(RR_END_EXIT,1);_Exit(1);}
 void isi_kasumi_patches(void){
-	if(*(uint16_t *)FW(0xc6655426, E72_KASUMI_SELECTOR)!=0xd30a || *(uint16_t *)FW(0xc6655508, E72_KASUMI_F9_BLO)!=0xd30b){fprintf(stderr,"unsupported KASUMI selectors\n");_Exit(1);}
+	if(*(uint16_t *)FW(0xc6655426, E72_KASUMI_SELECTOR)!=0xd30a || *(uint16_t *)FW(0xc6655508, E72_KASUMI_F9_BLO)!=0xd30b){unsupported("KASUMI selectors");}
 	static const unsigned char batch_entry[]={0xff,0xb5,0x84,0xb0,0x00,0x24,0x00,0x28,0x05,0x46,0xa4,0x46};
-	if(memcmp((void *)FW(0xc6655aac, E72_KASUMI_F8_BATCH),batch_entry,sizeof(batch_entry))){fprintf(stderr,"unsupported KASUMI f8 batch\n");_Exit(1);}
+	if(memcmp((void *)FW(0xc6655aac, E72_KASUMI_F8_BATCH),batch_entry,sizeof(batch_entry))){unsupported("KASUMI f8 batch");}
 	*(uint16_t *)FW(0xc6655426, E72_KASUMI_SELECTOR)=0x46c0;
 	*(uint16_t *)FW(0xc6655508, E72_KASUMI_F9_BLO)=0x46c0;
 #ifdef E72_FW091004
@@ -136,11 +139,11 @@ void isi_kasumi_patches(void){
 	 * hardware path (semaphore 3 + crypto engine; in the runtime it spins on the semaphore until
 	 * SIGALRM, phone 2026-12-04), longer ones the firmware's own software path c665d736 (key
 	 * schedule c665d3f2 + cipher c665d37e only). NOP the blo at c665ccbc: always software. */
-	if(*(uint16_t *)0xc665ccbcu!=0xd308){fprintf(stderr,"unsupported GEA selector\n");_Exit(1);}
+	if(*(uint16_t *)0xc665ccbcu!=0xd308){unsupported("GEA selector");}
 	*(uint16_t *)0xc665ccbcu=0x46c0;
 #endif
 	static const unsigned char bl9[]={0x00,0xf0,0xf9,0xfc},bl8[]={0x00,0xf0,0x0e,0xfd};	/* bl c6655f12 / bl c6655e58 */
-	if(memcmp((void *)FW(0xc665551c, E72_KASUMI_BL9_SITE),bl9,4) || memcmp((void *)FW(0xc6655438, E72_KASUMI_BL8_SITE),bl8,4)){fprintf(stderr,"unsupported KASUMI software calls\n");_Exit(1);}
+	if(memcmp((void *)FW(0xc665551c, E72_KASUMI_BL9_SITE),bl9,4) || memcmp((void *)FW(0xc6655438, E72_KASUMI_BL8_SITE),bl8,4)){unsupported("KASUMI software calls");}
 	isi_thumb_redirect((void *)FW(0xc6655524, E72_KASUMI_HW_BLOCK9),(uintptr_t)f9_soft);thumb_bl(FW(0xc665551c, E72_KASUMI_BL9_SITE),FW(0xc6655524, E72_KASUMI_HW_BLOCK9));	/* veneers in the dead hardware blocks */
 	isi_thumb_redirect((void *)FW(0xc6655440, E72_KASUMI_HW_BLOCK8),(uintptr_t)f8_soft);thumb_bl(FW(0xc6655438, E72_KASUMI_BL8_SITE),FW(0xc6655440, E72_KASUMI_HW_BLOCK8));
 	isi_thumb_redirect((void *)FW(0xc6655aac, E72_KASUMI_F8_BATCH),(uintptr_t)f8_batch_private);

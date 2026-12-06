@@ -20,6 +20,16 @@
  *   e5rt <dir> --os-soak <seconds>      offline: simulated embedded SIM + OS timers on the real clock +
  *                                       scheduler, no MDI (needs low-11200000.bin for the RAM drives)
  *   e5rt <dir> --os-timer-selftest | --os-timer-live-selftest   upstream OS timer tests
+ *   E5RT_REC=<file> e5rt <dir> --mdi ...   e72-linux: record every input of the live run (e72rr.h);
+ *                                       SIGTERM (recording: also INT, HUP, QUIT) stops it cleanly
+ *   e5rt <dir> --replay <file>          e72-linux: replay a recording (qemu-arm -cpu arm1176, same binary);
+ *                                       E5RT_REPLAY_WATCHDOG=<s> (default 60, 0 = off) ends a replay that
+ *                                       takes no record for that long: a gdb session sets it to 0 (the
+ *                                       host wrapper does) or uses "handle SIGALRM nopass".
+ *                                       Observers (replay only, e72rr.h): E5RT_WATCH=<addr>:<len>,..
+ *                                       prints changes, E5RT_REPLAY_DUMP=<dir>:<when>,.. dumps memory,
+ *                                       E5RT_REPLAY_BREAK=<when>,.. calls e72rr_break (gdb); <when> =
+ *                                       seconds of the phone's CLOCK_MONOTONIC (1234.567) or #<record>
  * One live start per Linux boot (the DSP ring state moves on). */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -42,6 +52,7 @@
 #include "meas_tap.h"
 #include "thumb_redirect.h"
 #include "fw_entry.h"
+#include "e72rr.h"
 #include <ctype.h>
 #include <elf.h>
 #include <sys/auxv.h>
@@ -105,6 +116,7 @@ static void region(uint32_t address, size_t length)
 		fprintf(stderr, "map %08x+%zx: %s\n", address, length, p == MAP_FAILED ? strerror(errno) : "placed elsewhere");
 		exit(1);
 	}
+	e72rr_region(address, length);	/* e72-linux: the region table of the replay's observers (e72rr.h) */
 }
 
 /* ---- e72-linux: the firmware <-> C boundary, the same in every run (fw_entry.h) ---- */
@@ -112,13 +124,15 @@ static void region(uint32_t address, size_t length)
 #define FW_STR(x) FW_STR_(x)
 #define FW_NEST 8	/* C -> firmware -> C hook -> firmware ...: levels with a save slot */
 /* [0] firmware calls active, [1] the C lr while the slot is looked up; level d (1..FW_NEST) at
- * [16 * d]: r4-r11, sp, lr of the C caller. A static area instead of pushes: a nested call can
+ * [16 * d]: r4-r11, sp, lr of the C caller, fn. A static area instead of pushes: a nested call can
  * come from C code that runs on a small firmware task stack. */
 __attribute__((used)) uint32_t fw_entry_ctl[16 * (FW_NEST + 1)] __attribute__((aligned(8)));
+__attribute__((used)) void (*fw_entry_observer)(uint32_t fn);	/* fw_entry.h */
 __attribute__((used, noreturn)) void fw_entry_overflow(void)
 {
 	static const char text[] = "firmware entry: more than " FW_STR(FW_NEST) " nested calls\n";
 	write(2, text, sizeof(text) - 1);
+	e72rr_end(RR_END_EXIT, 125);
 	_exit(125);
 }
 /* r0-r3 = a0-a3, [sp] = fn, more, n. The firmware must not see where the C caller's stack is
@@ -140,6 +154,7 @@ __asm__(".text\n.balign 4\n.arm\n.global fw_entry\n.type fw_entry,%function\nfw_
 	"ldr r4, [r4, #4]\n"
 	"str r4, [r12, #36]\n"
 	"ldmia sp, {r4-r6}\n"		/* fn, more, n from the caller's stack */
+	"str r4, [r12, #40]\n"		/* fn, for fw_entry_observer */
 	"cmp lr, #1\n"
 	"ldreq sp, =" FW_STR(FW_ENTRY_TOP) "\n"	/* outermost: the fixed entry stack; nested: stay */
 	"sub sp, sp, r6, lsl #2\n"	/* more[0..n-1] as stack arguments, sp 8-byte aligned */
@@ -162,7 +177,16 @@ __asm__(".text\n.balign 4\n.arm\n.global fw_entry\n.type fw_entry,%function\nfw_
 	"add r12, r12, r3, lsl #6\n"
 	"ldr sp, [r12, #32]\n"
 	"ldr lr, [r12, #36]\n"
+	"ldr r1, [r12, #40]\n"
 	"ldmia r12, {r4-r11}\n"
+	"ldr r12, =fw_entry_observer\n"	/* e72-linux: the replay's observers (NULL: return at once) */
+	"ldr r12, [r12]\n"
+	"cmp r12, #0\n"
+	"bxeq lr\n"
+	"push {r0, lr}\n"		/* the result and the C lr; sp stays 8-byte aligned */
+	"mov r0, r1\n"
+	"blx r12\n"			/* observer(fn) on the C caller's stack */
+	"pop {r0, lr}\n"
 	"bx lr\n.ltorg\n");
 
 /* firmware -> C hooks: one copy of hook_tpl per hook in HOOK_PAGE, entered in ARM state from the
@@ -171,8 +195,8 @@ __asm__(".text\n.balign 4\n.arm\n.global fw_entry\n.type fw_entry,%function\nfw_
  * sp there; a hook the firmware calls inside another hook's firmware call is already on it.
  * hook_ctl: [0] hooks active, [1] firmware sp of the outermost (shown by failure()), [2] parked lr */
 __attribute__((used)) uint32_t hook_ctl[4];
-extern const uint32_t hook_tpl[], hook_tpl_r1[], hook_tpl_fn[], hook_tpl_end[];
-__asm__(".text\n.balign 4\n.arm\n.global hook_tpl, hook_tpl_r1, hook_tpl_fn, hook_tpl_end\nhook_tpl:\n"
+extern const uint32_t hook_tpl[], hook_tpl_r0[], hook_tpl_r1[], hook_tpl_fn[], hook_tpl_end[];
+__asm__(".text\n.balign 4\n.arm\n.global hook_tpl, hook_tpl_r0, hook_tpl_r1, hook_tpl_fn, hook_tpl_end\nhook_tpl:\n"
 	"ldr r12, 3f\n"
 	"str lr, [r12, #8]\n"
 	"ldr lr, [r12]\n"
@@ -194,6 +218,7 @@ __asm__(".text\n.balign 4\n.arm\n.global hook_tpl, hook_tpl_r1, hook_tpl_fn, hoo
 	"ldr r2, [r12]\n"
 	"sub r2, r2, #1\n"
 	"str r2, [r12]\n"
+	"hook_tpl_r0: mov r0, r0\n"	/* mov r0, #0 for ISI_HOOK_VOID */
 	"hook_tpl_r1: mov r1, #0\n"	/* nop for ISI_HOOK_R1 */
 	"mov r2, #0\nmov r3, #0\nmov r12, #0\n"
 	"msr cpsr_f, #0\n"
@@ -215,11 +240,19 @@ unsigned int isi_hook_redirect(void *code, uintptr_t target, unsigned int flags)
 	v[((uintptr_t)hook_tpl_fn - (uintptr_t)hook_tpl) / 4] = target;
 	if (flags & ISI_HOOK_R1)
 		v[((uintptr_t)hook_tpl_r1 - (uintptr_t)hook_tpl) / 4] = 0xe1a00000;	/* mov r0, r0 */
+	if (flags & ISI_HOOK_VOID)
+		v[((uintptr_t)hook_tpl_r0 - (uintptr_t)hook_tpl) / 4] = 0xe3a00000;	/* mov r0, #0 */
 	__builtin___clear_cache((char *)v, (char *)v + size);
 	return isi_thumb_redirect(code, (uintptr_t)v);
 }
 void fw_entry_init(void)
 {
+	/* e72-linux: no access below the entry stack (the probe page is under it) */
+	if (mmap((void *)(uintptr_t)FW_ENTRY_GUARD, 0x1000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+		 -1, 0) != (void *)(uintptr_t)FW_ENTRY_GUARD) {
+		fprintf(stderr, "map %08x (entry stack guard): %s\n", FW_ENTRY_GUARD, strerror(errno));
+		exit(1);
+	}
 	region(FW_ENTRY_STACK, FW_ENTRY_TOP - FW_ENTRY_STACK);
 	region(HOOK_STACK, HOOK_TOP - HOOK_STACK);
 	if (mmap((void *)(uintptr_t)HOOK_PAGE, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
@@ -290,25 +323,42 @@ static void fill(const char *dir, const char *name, off_t offset, uint32_t addre
 	close(fd);
 }
 
-static void firmware_assert(uint32_t expression, uint32_t file, uint32_t line)
+/* e72-linux: the firmware's assert, reset and MDI ring dump traps (trap() below, entered in ARM
+ * state) come on a firmware task stack: 4-byte aligned, inside DATA, a few hundred bytes. Their
+ * reports run on trap_stack instead: glibc's printf reads 64-bit arguments (the recorder's summary,
+ * the replay's verdict in e72rr_end) from the wrong slots without the AAPCS 8-byte alignment and
+ * takes ~10 KB for stderr, and frames under the firmware sp would overwrite the DATA the reset
+ * report shows (task stack guards, the caller's buffers). The stub parks the firmware's r4-r7, sp
+ * and lr in trap_regs, keeps r0-r3 (the handler's arguments) and jumps to the handler, which never
+ * returns. sbif_invalid goes the same way (sbif_write is a callback on the SBIF task's stack). */
+__attribute__((used)) uint32_t trap_regs[6];	/* r4-r7, sp, lr of the trapped code */
+__attribute__((used)) uint64_t trap_stack[4096];	/* 32 KB */
+#define TRAP_STUB(stub, handler) \
+	".arm\n.type " #stub ",%function\n" #stub ":\n" \
+	"ldr r12, =trap_regs\n" \
+	"stmia r12, {r4-r7}\n" \
+	"str sp, [r12, #16]\n" \
+	"str lr, [r12, #20]\n" \
+	"ldr sp, =trap_stack+32768\n" \
+	"b " #handler "\n.ltorg\n"
+void assert_entry(void), reset_entry(void), ring_panic_entry(void);
+_Noreturn void sbif_invalid(const char *reason);
+__asm__(".text\n.balign 4\n" TRAP_STUB(assert_entry, firmware_assert) TRAP_STUB(reset_entry, e5rt_firmware_reset)
+	TRAP_STUB(ring_panic_entry, ring_panic) TRAP_STUB(sbif_invalid, sbif_report));
+
+__attribute__((used, noreturn)) void firmware_assert(uint32_t expression, uint32_t file, uint32_t line)
 {
 	fprintf(stderr, "firmware assertion: expr=%08x file=%08x line=%u\n", expression, file, line);
 	if (expression >= CODE && expression < CODE + CODE_SIZE && file >= CODE && file < CODE + CODE_SIZE)
 		fprintf(stderr, "%.192s: %u: %.192s\n", (char *)(uintptr_t)file, line, (char *)(uintptr_t)expression);
+	e72rr_end(RR_END_EXIT, 120);
 	_exit(120);
 }
 
-uint32_t e5rt_reset_regs[4];	/* r4-r7 of the firmware caller (reset_entry) */
-void e5rt_firmware_reset(uint32_t reason, uint32_t unused1, uint32_t unused2, uint32_t unused3, uint32_t caller);
-/* the thumb trap enters here in ARM state: keep r4-r7, pass the firmware lr as 5th argument */
-__attribute__((naked)) static void reset_entry(void)
+/* reset(reason): the caller is the firmware lr, r4-r7 what it was working on (trap_regs) */
+__attribute__((used, noreturn)) void e5rt_firmware_reset(uint32_t reason)
 {
-	__asm__ volatile("ldr r3, =e5rt_reset_regs\n\tstm r3, {r4-r7}\n\tpush {lr}\n\tbl e5rt_firmware_reset\n\t.ltorg\n");
-}
-void e5rt_firmware_reset(uint32_t reason, uint32_t unused1, uint32_t unused2, uint32_t unused3, uint32_t caller)
-{
-	(void)unused1; (void)unused2; (void)unused3;
-	fprintf(stderr, "firmware reset requested: %08x (called from %08x)\n", reason, caller);
+	fprintf(stderr, "firmware reset requested: %08x (called from %08x)\n", reason, trap_regs[5]);
 	if (reason == 6)	/* task switch c6658af4: a task stack guard lost its 0xaaaaaaaa canary */
 		for (unsigned t = 0; t < 48; t++) {
 			if (stack_guard_broken(t)) {
@@ -327,21 +377,23 @@ void e5rt_firmware_reset(uint32_t reason, uint32_t unused1, uint32_t unused2, ui
 			}
 		}
 	for (unsigned r = 0; r < 4; r++) {	/* what the caller was working on (e.g. the parsed message) */
-		uint32_t v = e5rt_reset_regs[r];
+		uint32_t v = trap_regs[r];
 		fprintf(stderr, "r%u=%08x", r + 4, v);
 		if (v >= DATA + 16 && v + 112 <= DATA + DATA_SIZE)
 			for (unsigned i = 0; i < 112; i++)
 				fprintf(stderr, "%s%02x", i % 16 ? " " : "\n  ", ((unsigned char *)(uintptr_t)(v - 16))[i]);
 		fprintf(stderr, "\n");
 	}
+	e72rr_end(RR_END_EXIT, 121);
 	_exit(121);
 }
 
-static void ring_panic(uint32_t text)
+__attribute__((used, noreturn)) void ring_panic(uint32_t text)
 {
 	volatile uint32_t *ap = (void *)(uintptr_t)0xc601bce0u, *dsp = (void *)(uintptr_t)0xc601bdf0u;
 	fprintf(stderr, "MDI ring panic from %08lx: %.80s (ap hdr %08x, dsp hdr %08x)\n",
-		(unsigned long)(uintptr_t)__builtin_return_address(0), (char *)(uintptr_t)text, ap[0], dsp[0]);
+		(unsigned long)trap_regs[5], (char *)(uintptr_t)text, ap[0], dsp[0]);
+	e72rr_end(RR_END_EXIT, 123);
 	_exit(123);
 }
 
@@ -374,6 +426,9 @@ static unsigned msgs_head, msgs_tail, msgs_printed, msgs_dropped;
 static uint32_t (*send_task_original)(uint32_t, uint32_t);
 static uint32_t (*const current_task)(void) = (void *)(uintptr_t)FW(0xc63bdbc9u, E72_FW_CURRENT_TASK);
 static uint64_t monotonic_ms(void);
+/* e72-linux: the time stamp of the hook and of probe_c, taken once per serve iteration: no
+ * clock_gettime on a firmware stack (its frame there would differ between the phone and a replay) */
+static uint32_t log_ms;
 static uint32_t send_task_hook(uint32_t task, uint32_t message)
 {
 	if (msg_armed) {
@@ -390,10 +445,10 @@ static uint32_t send_task_hook(uint32_t task, uint32_t message)
 		}
 		if (hs_trace && !hs_d8_ms && message >= DATA && message + 10 <= DATA + DATA_SIZE &&
 		    ((const uint8_t *)(uintptr_t)message)[3] == 0xed && ((const uint8_t *)(uintptr_t)message)[9] == 0xd8)
-			hs_d8_ms = (uint32_t)monotonic_ms();	/* first CELL_DCH slot report */
+			hs_d8_ms = log_ms;	/* first CELL_DCH slot report */
 		if (msgs_head - msgs_tail < 2048) {
 			typeof(msgs[0]) *r = &msgs[msgs_head % 2048];
-			r->ms = (uint32_t)monotonic_ms();
+			r->ms = log_ms;
 			r->to = task;
 			r->from = current_task();
 			r->n = message >= DATA && message + 64 <= DATA + DATA_SIZE ? 10 : 0;
@@ -545,7 +600,7 @@ __attribute__((used)) uint32_t probe_c(uint32_t id, const uint32_t *regs)
 		if (msg_armed && probes[id].logged < 300 && probe_head - probe_tail < 4096) {
 			probes[id].logged++;
 			typeof(probe_ring[0]) *r = &probe_ring[probe_head % 4096];
-			r->ms = (uint32_t)monotonic_ms();
+			r->ms = log_ms;
 			r->id = id;
 			r->r[0] = regs[0]; r->r[1] = regs[1]; r->r[2] = regs[2]; r->r[3] = regs[3];
 			r->lr = regs[5];
@@ -705,6 +760,20 @@ static void msg_trace_flush(void)
  *   or 20 s after arming without one. Files in E5RT_HS_DIR (default /tmp/hs). */
 static volatile sig_atomic_t hs_stop;	/* SIGTERM: leave the serve loop, print the summary */
 static void hs_term(int sig) { (void)sig; hs_stop = 1; }
+/* e72-linux: SIGTERM is the clean stop, its handler on the altstack (it can come while firmware runs
+ * on a task stack in DATA; task 0x2f has 0x68 bytes, a frame would land under the firmware sp). A
+ * recording stops the same way on SIGINT, SIGHUP and SIGQUIT (the ring flushed, END written:
+ * e72rr.h); without E5RT_REC and in a replay those keep their default action. */
+static void stop_signals(void (*handler)(int))
+{
+	struct sigaction st = {.sa_handler = handler, .sa_flags = SA_ONSTACK};
+	sigaction(SIGTERM, &st, NULL);
+	if (e72rr_mode == E72RR_RECORD) {
+		sigaction(SIGINT, &st, NULL);
+		sigaction(SIGHUP, &st, NULL);
+		sigaction(SIGQUIT, &st, NULL);
+	}
+}
 static const char *hs_dir = "/tmp/hs";
 static uint32_t hs_arm_ms, hs_done;	/* hs_done bits: 1 base, 2 dch1, 4 dch3, 8 no-d8 */
 static struct { uint32_t ms, a, b, c; uint8_t op; } hs_ops[1024];
@@ -764,8 +833,7 @@ static void hs_install(void)
 		hs_dir = getenv("E5RT_HS_DIR");
 	mkdir(hs_dir, 0700);
 	signal(SIGCHLD, SIG_IGN);
-	struct sigaction st = {.sa_handler = hs_term, .sa_flags = SA_ONSTACK};	/* e72-linux: as in main */
-	sigaction(SIGTERM, &st, NULL);
+	stop_signals(hs_term);	/* e72-linux: as in main */
 	fprintf(stderr, "hs trace installed (cache services, tx 06 payloads, snapshots in %s)\n", hs_dir);
 }
 static void hs_file(const char *tag, const char *what, const void *p, size_t size)
@@ -829,8 +897,10 @@ static void hs_snapshot(const char *tag)
 		alarm(0);
 		hs_file(tag, "priv-ap", (const void *)(uintptr_t)DATA, DATA_SIZE);
 		hs_file(tag, "priv-dsp", (const void *)(uintptr_t)DSP_BUF, 0x80000);
-		hs_real(tag, "real-ap", FW("1fd50000", "17d50000"), 0, DATA_SIZE, 0);	/* /dev/mem refuses it: e5mem */
-		hs_real(tag, "real-dsp", "10000000", 0x140000, 0x80000, 0);	/* e5mem too: no new mapping of the DSP window (its kernel alias already existed in the good xg28) */
+		if (!e72rr_replaying()) {	/* e72-linux: a replay has no real memory */
+			hs_real(tag, "real-ap", FW("1fd50000", "17d50000"), 0, DATA_SIZE, 0);	/* /dev/mem refuses it: e5mem */
+			hs_real(tag, "real-dsp", "10000000", 0x140000, 0x80000, 0);	/* e5mem too: no new mapping of the DSP window (its kernel alias already existed in the good xg28) */
+		}
 		_exit(0);
 	}
 	if (pid < 0)
@@ -889,9 +959,9 @@ static void patches(void)
 	word(FW(0xc6658ce4, E72_GET_CPSR), 0xe3a00013);	/* get CPSR -> SVC mode */
 	word(FW(0xc6658ce8, (E72_GET_CPSR+4u)), 0xe12fff1e);
 	word(FW(0xc6658da4, E72_CACHE_BARRIER), 0xe12fff1e);	/* cache barrier -> bx lr */
-	trap(FW_ASSERT, (void (*)())firmware_assert);
+	trap(FW_ASSERT, assert_entry);	/* e72-linux: the handlers on trap_stack */
 	trap(FW_RESET, reset_entry);
-	trap(FW(0xc63c9d30, E72_FW_RING_DUMP), (void (*)())ring_panic);	/* MDI ring dump + reset 0xd (diagnostic) */
+	trap(FW(0xc63c9d30, E72_FW_RING_DUMP), ring_panic_entry);	/* MDI ring dump + reset 0xd (diagnostic) */
 	/* DSP measurement frames (res 0x38 msg 0x15, from dev 0x7c) with a type-1 sub-block whose u16 at +6
 	 * is 0 make the sub-block parser c635492c call reset 0xa after it has already handled the block
 	 * (phone xo2/xo5: the DSP keeps the radio session it had under Symbian). Development patch: NOP the
@@ -918,6 +988,7 @@ static const char *pool_dump;
 static void terminate(int sig)
 {
 	(void)sig;
+	e72rr_end(RR_END_EXIT, 143);
 	if (pool_dump) {
 		int fd = open(pool_dump, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 		if (fd >= 0) {
@@ -937,12 +1008,19 @@ static void failure(int sig, siginfo_t *info, void *context)
 {
 	if (sig == SIGSEGV && isi_sim_fault(info, context))
 		return;	/* a trapped SIM register access, forwarded to the bridge */
+	if (sig == SIGALRM && e72rr_watchdog())
+		return;	/* e72-linux: a replay that is slow, not stuck (e72rr.h) */
 	ucontext_t *uc = context;
 	char text[200];
 	int n = snprintf(text, sizeof(text), "signal %d at %08lx pc %08lx lr %08lx sp %08lx\n", sig,
 			 (unsigned long)(uintptr_t)info->si_addr, (unsigned long)uc->uc_mcontext.arm_pc,
 			 (unsigned long)uc->uc_mcontext.arm_lr, (unsigned long)uc->uc_mcontext.arm_sp);
 	write(2, text, n);
+	if (sig == SIGBUS && info->si_code == BUS_ADRALN) {	/* e72-linux: qemu-arm; the phone's kernel fixes these up */
+		n = snprintf(text, sizeof(text), "unaligned access at pc %08lx (fixed up on the phone: /proc/cpu/alignment)\n",
+			     (unsigned long)uc->uc_mcontext.arm_pc);
+		write(2, text, n);
+	}
 	if (hs_trace) {	/* the last cache-service calls before the fault */
 		n = snprintf(text, sizeof(text), "hs counts %u %u %u %u %u, task %02x, last:", hs_count[0], hs_count[1], hs_count[2], hs_count[3], hs_count[4], ((uint8_t *)(uintptr_t)SCHED)[2]);
 		for (unsigned i = hs_head > 4 ? hs_head - 4 : 0; i < hs_head && n < 180; i++)
@@ -967,6 +1045,7 @@ static void failure(int sig, siginfo_t *info, void *context)
 		text[n++] = '\n';
 		write(2, text, n);
 	}
+	e72rr_end(RR_END_SIGNAL, sig);
 	_exit(122);
 }
 
@@ -1095,9 +1174,11 @@ static int dsp_tx_selftest(void)
 static unsigned char sbif_store[0xfc000];
 static int sbif_attached;
 static unsigned sbif_writes;
-static _Noreturn void sbif_invalid(const char *reason)
+/* sbif_invalid(reason): the trap stub above, then this on trap_stack */
+__attribute__((used, noreturn)) void sbif_report(const char *reason)
 {
 	fprintf(stderr, "private SBIF: %s\n", reason);
+	e72rr_end(RR_END_EXIT, 124);
 	_exit(124);
 }
 static int sbif_guest(uintptr_t p, unsigned size)
@@ -1193,7 +1274,7 @@ static void ul_tb_put(int fd, const uint8_t *payload, uint32_t size)
 	if (n > 0x80000u - offset)
 		n = 0x80000u - offset;
 	struct rapuyama_mdi_put put = {.offset = offset, .size = n, .buffer = (uintptr_t)(DSP_BUF + offset)};
-	if (ioctl(fd, RAPUYAMA_MDI_DSP_PUT, &put)) {
+	if (e72rr_ioctl(RR_S_DSP_PUT, fd, RAPUYAMA_MDI_DSP_PUT, &put)) {
 		if (ul_put_errors++ < 3)
 			fprintf(stderr, "uplink TB put dsp %06x: %s\n", dsp, strerror(errno));
 		if (errno == ENOTTY) {
@@ -1212,9 +1293,10 @@ static void ul_tb_put(int fd, const uint8_t *payload, uint32_t size)
 		printf("\n");
 	}
 	if (ul_puts++ < 5) {
-		/* first few: read the real window back through e5mem (debugfs, no lasting mapping) */
+		/* first few: read the real window back through e5mem (debugfs, no lasting mapping; e72-linux:
+		   only printed, not recorded: a replay says "unavailable") */
 		static uint8_t back[UL_TB_SIZE];
-		int in = open(FW("/sys/kernel/debug/e5mem/10000000", "/sys/kernel/debug/e72mem/10000000"), O_RDONLY);
+		int in = e72rr_replaying() ? -1 : open(FW("/sys/kernel/debug/e5mem/10000000", "/sys/kernel/debug/e72mem/10000000"), O_RDONLY);
 		ssize_t got = in < 0 ? -1 : pread(in, back, n, 0x140000 + offset);
 		if (in >= 0)
 			close(in);
@@ -1288,6 +1370,8 @@ static unsigned lat61[6], wake_rx[6], rx_gap_long;
 static uint32_t lat61_max, wake_rx_max, rx_gap_max;
 static uint64_t now_us(void)
 {
+	if (e72rr_replaying())	/* e72-linux: log clocks follow the recorded firmware clock */
+		return e72rr_virtual_us();
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (uint64_t)t.tv_sec * 1000000u + t.tv_nsec / 1000;
@@ -1454,6 +1538,7 @@ static int pool2_fd = -2;
 static unsigned pool2_gets, pool2_errors;
 static uint32_t outside_last[2];
 static uint64_t dsp_get_bytes;
+static unsigned dsp_get_site = RR_S_DSP_GET;	/* e72-linux: the recorder's call site (firmware trap or dealloc tags) */
 __attribute__((used)) void dsp_get_c(uint32_t start, uint32_t end)
 {
 	dsp_get_calls++;
@@ -1469,9 +1554,9 @@ __attribute__((used)) void dsp_get_c(uint32_t start, uint32_t end)
 		return;
 	if (end >= start && start >= DSP_BUF + 0x80000u && end < DSP_BUF + 0xd0000u) {
 		if (pool2_fd == -2)
-			pool2_fd = open("/sys/kernel/debug/e72mem/pool2", O_RDONLY | O_CLOEXEC);
+			pool2_fd = e72rr_open(RR_S_OPEN_POOL2, "/sys/kernel/debug/e72mem/pool2", O_RDONLY | O_CLOEXEC);
 		uint32_t n = end - start + 1;
-		if (pool2_fd < 0 || pread(pool2_fd, (void *)(uintptr_t)start, n, start - (DSP_BUF + 0x80000u)) != (ssize_t)n)
+		if (pool2_fd < 0 || e72rr_pread(RR_S_POOL2, pool2_fd, (void *)(uintptr_t)start, n, start - (DSP_BUF + 0x80000u)) != (ssize_t)n)
 			pool2_errors++;
 		else
 			pool2_gets++;
@@ -1494,7 +1579,7 @@ __attribute__((used)) void dsp_get_c(uint32_t start, uint32_t end)
 	for (uint32_t a = start; a <= end;) {
 		uint32_t n = end - a + 1 > 8192 ? 8192 : end - a + 1;
 		struct rapuyama_mdi_get get = {.offset = a - DSP_BUF, .size = n, .buffer = a};
-		if (ioctl(mdi, RAPUYAMA_MDI_DSP_GET, &get)) {
+		if (e72rr_ioctl(dsp_get_site, mdi, RAPUYAMA_MDI_DSP_GET, &get)) {
 			dsp_get_errors++;
 			if (errno == ENOTTY)
 				dsp_get = 0;
@@ -1551,7 +1636,9 @@ static int dealloc_tags_refresh(uint32_t *d)
 	for (int k = 0; k < 3; k++) {
 		uint32_t p = list[(found + k) & 127];
 		if (!d[field[k]]) {
+			dsp_get_site = RR_S_DSP_GET_TAGS;
 			dsp_get_c(p - 4, p - 1);
+			dsp_get_site = RR_S_DSP_GET;
 			d[field[k]] = __builtin_bswap32(*(const volatile uint32_t *)(uintptr_t)(p - 4));
 		}
 		fprintf(stderr, "mdi dealloc tag %d: buffer %08x tag %08x\n", k, p, d[field[k]]);
@@ -1586,7 +1673,7 @@ static int mdi_forward(void)
 					tx_scan((const uint8_t *)(uintptr_t)(DATA + off), size);
 			}
 		}
-		ssize_t n = write(mdi, d, sizeof(d));
+		ssize_t n = e72rr_write(RR_S_MDI_WRITE, mdi, d, sizeof(d));
 		if (n == sizeof(d) && is61 && msg_armed && t_last_rx)
 			lat_add(lat61, &lat61_max, (uint32_t)(now_us() - t_last_rx));
 		if (n < 0 && errno == EAGAIN)
@@ -1620,7 +1707,7 @@ static int mdi_pump(void)
 	struct rapuyama_mdi_status st;
 	uint32_t d[4];
 	ssize_t n;
-	if (ioctl(mdi, RAPUYAMA_MDI_STATUS, &st)) {
+	if (e72rr_ioctl(RR_S_MDI_STATUS_PUMP, mdi, RAPUYAMA_MDI_STATUS, &st)) {
 		fprintf(stderr, "mdi status failed: %s\n", strerror(errno));
 		return 1;
 	}
@@ -1636,7 +1723,7 @@ static int mdi_pump(void)
 		fw_enter0(FW_MDI_EVENT_IRQ);
 		schedule();
 	}
-	while ((n = read(mdi, d, sizeof(d))) == sizeof(d)) {
+	while ((n = e72rr_read(RR_S_MDI_READ, mdi, d, sizeof(d))) == sizeof(d)) {
 		if (msg_armed) {
 			uint64_t t = now_us();
 			if (!rx_since_wake++ && t_wake)
@@ -1713,7 +1800,7 @@ static int drain(void)
 				printf(" %02x", r[j]);
 			printf("\n");
 		}
-		if (backend >= 0 && write(backend, r, size) != (ssize_t)size) {
+		if (backend >= 0 && e72rr_write(RR_S_ISI_WRITE, backend, r, size) != (ssize_t)size) {
 			static unsigned dropped;	/* phonet0 down (nobody up yet) or full: drop, like a radio link */
 			if (errno != ENETDOWN && errno != ENOBUFS && errno != EAGAIN) {
 				fprintf(stderr, "backend write failed: %s\n", strerror(errno));
@@ -1741,20 +1828,10 @@ static int ramdrives(void)
 		fprintf(stderr, "unsupported SBIF RAM drive table\n");
 		return 1;
 	}
-	int fd = open("/dev/mem", O_RDONLY | O_SYNC | O_CLOEXEC);
-	if (fd < 0) {
-		perror("/dev/mem");
-		return 1;
-	}
-	void *phys = mmap(NULL, RAMDRIVES_SIZE, PROT_READ, MAP_SHARED, fd, RAMDRIVES_PA);
-	close(fd);
-	if (phys == MAP_FAILED) {
-		perror("RAM drives");
-		return 1;
-	}
+	/* e72-linux: /dev/mem -> the copy in e72rr.c (recorded; a replay takes the recorded bytes) */
 	region(RAMDRIVES, RAMDRIVES_SIZE);
-	memcpy((void *)(uintptr_t)RAMDRIVES, phys, RAMDRIVES_SIZE);
-	munmap(phys, RAMDRIVES_SIZE);
+	if (e72rr_ramdrives(RAMDRIVES_PA, (void *)(uintptr_t)RAMDRIVES, RAMDRIVES_SIZE))
+		return 1;
 	const unsigned char *d = (void *)(uintptr_t)RAMDRIVES;
 	printf("SBIF RAM drives 9/10: private copy of pa %08x, headers %02x%02x%02x%02x / %02x%02x%02x%02x\n", RAMDRIVES_PA,
 	       d[0], d[1], d[2], d[3], d[0x7e000], d[0x7e001], d[0x7e002], d[0x7e003]);
@@ -1764,9 +1841,22 @@ static int ramdrives(void)
 static int serve(unsigned seconds);
 static uint64_t monotonic_ms(void)
 {
+	if (e72rr_replaying())	/* e72-linux: as now_us */
+		return e72rr_virtual_us() / 1000;
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+/* e72-linux: the replay compares this CRC with the recorded one at checkpoint iterations (e72rr.h) */
+static uint32_t checkpoint(uint32_t crc)
+{
+	const uint32_t own[3] = {forwarded, seen_tx, seen_event};
+	crc = e72rr_crc32(crc, (const void *)(uintptr_t)(HOST_QUEUE - 0x2fu * 0x20u), 0x30 * 0x20);	/* 48 task queues */
+	crc = e72rr_crc32(crc, (const void *)(uintptr_t)(SCHED + 2), 1);	/* current task */
+	crc = e72rr_crc32(crc, (const void *)(uintptr_t)MDI_AP, 0x220);	/* both MDI rings */
+	crc = e72rr_crc32(crc, (const void *)(uintptr_t)0xc603334cu, 8);	/* emulated counters */
+	crc = e72rr_crc32(crc, own, sizeof(own));
+	return isi_os_timer_checkpoint(isi_sim_checkpoint(crc));
 }
 static unsigned os_fired;	/* firmware timers expired on the Linux clock (E5RT_OS_CLOCK=1) */
 /* offline: RAM drives from the low-memory dump (pa 0x11200000) */
@@ -1782,7 +1872,7 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 	sbif_attach();
 	struct rapuyama_mdi_status st;
 	uint32_t buffers = 1;
-	mdi = open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	mdi = e72rr_open(RR_S_OPEN_MDI, device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	if (mdi < 0) {
 		perror(device);
 		return 1;
@@ -1801,7 +1891,8 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 		buffers = 2;
 		printf("DSP buffer window mapped directly\n");
 	}
-	if (ioctl(mdi, RAPUYAMA_MDI_BUFFERS, &buffers) || ioctl(mdi, RAPUYAMA_MDI_STATUS, &st) || st.version != 2) {
+	if (e72rr_ioctl(RR_S_MDI_BUFFERS, mdi, RAPUYAMA_MDI_BUFFERS, &buffers) ||
+	    e72rr_ioctl(RR_S_MDI_STATUS_SETUP, mdi, RAPUYAMA_MDI_STATUS, &st) || st.version != 2) {
 		perror("mdi setup");
 		return 1;
 	}
@@ -1820,14 +1911,14 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 			return 1;
 		memcpy(p, m, sizeof(m));
 		printf("probe: version request to dev %02x resource %02x\n", probe_dev, probe_res);
-		alarm(2);
+		e72rr_alarm(2);
 		send(p);
-		alarm(0);
+		e72rr_alarm(0);
 	}
 	if (getenv("E5RT_PERIPH_WATCH"))
 		periph_init();
 	if (packet_device) {
-		backend = open(packet_device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+		backend = e72rr_open(RR_S_OPEN_BACKEND, packet_device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 		if (backend < 0) {
 			perror(packet_device);
 			return 1;
@@ -1835,11 +1926,12 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 		printf("backend %s attached, serving %s\n", packet_device, seconds ? "a while" : "until killed");
 		return serve(seconds);
 	}
-	for (uint64_t end = monotonic_ms() + seconds * 1000ull; monotonic_ms() < end;) {
+	for (uint64_t end = monotonic_ms() + seconds * 1000ull; e72rr_iter(RR_S_ITER_LIVE, monotonic_ms() < end, checkpoint);) {
 		struct pollfd w[2] = {{.fd = mdi, .events = POLLIN | POLLPRI}, {.fd = isi_sim_fd(), .events = POLLIN}};
-		if (poll(w, isi_sim_embedded() ? 2 : 1, isi_sim_embedded() ? (int)isi_sim_timeout() : 100) < 0 && errno != EINTR)
+		log_ms = (uint32_t)monotonic_ms();
+		if (e72rr_poll(RR_S_POLL_LIVE, w, isi_sim_embedded() ? 2 : 1, isi_sim_embedded() ? (int)isi_sim_timeout() : 100) < 0 && errno != EINTR)
 			return 1;
-		alarm(2);
+		e72rr_alarm(2);
 		sbif_service();
 		isi_sim_service();
 		isi_identity_report();
@@ -1847,9 +1939,9 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 		schedule();
 		if (mdi_pump() || drain())
 			return 1;
-		alarm(0);
+		e72rr_alarm(0);
 	}
-	if (ioctl(mdi, RAPUYAMA_MDI_STATUS, &st))
+	if (e72rr_ioctl(RR_S_MDI_STATUS_END, mdi, RAPUYAMA_MDI_STATUS, &st))
 		return 1;
 	printf("mdi status ap=%08x dsp=%08x rx=%u tx=%u event=%u\n", st.ap, st.dsp, st.rx_interrupts, st.tx_interrupts, st.event_interrupts);
 	printf("os timers fired %u\n", os_fired);
@@ -1862,13 +1954,16 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 static int serve(unsigned seconds)
 {
 	static unsigned char frame[65541];
-	for (uint64_t end = monotonic_ms() + seconds * 1000ull; (!seconds || monotonic_ms() < end) && !hs_stop;) {
+	/* e72-linux: in a replay the recording decides when the loop ends (e72rr_iter) */
+	for (uint64_t end = monotonic_ms() + seconds * 1000ull;
+	     e72rr_iter(RR_S_ITER_SERVE, (!seconds || monotonic_ms() < end) && !hs_stop, checkpoint);) {
 		struct pollfd w[3] = {{.fd = mdi, .events = POLLIN | POLLPRI}, {.fd = backend, .events = POLLIN}, {.fd = isi_sim_fd(), .events = POLLIN}};
-		if (poll(w, isi_sim_embedded() ? 3 : 2, isi_sim_embedded() ? (int)isi_sim_timeout() : 100) < 0 && errno != EINTR)
+		if (e72rr_poll(RR_S_POLL_SERVE, w, isi_sim_embedded() ? 3 : 2, isi_sim_embedded() ? (int)isi_sim_timeout() : 100) < 0 && errno != EINTR)
 			return 1;
 		t_wake = now_us();
+		log_ms = (uint32_t)(t_wake / 1000);
 		rx_since_wake = 0;
-		alarm(2);
+		e72rr_alarm(2);
 		sbif_service();
 		isi_sim_service();
 		isi_identity_report();
@@ -1877,7 +1972,7 @@ static int serve(unsigned seconds)
 		if (mdi_pump())
 			return 1;
 		if (w[1].revents & POLLIN) {
-			ssize_t n = read(backend, frame, sizeof(frame));
+			ssize_t n = e72rr_read(RR_S_ISI_READ, backend, frame, sizeof(frame));
 			if (n < 0 && errno != EAGAIN && errno != EINTR)
 				return 1;
 			if (n > 0) {
@@ -1904,7 +1999,7 @@ static int serve(unsigned seconds)
 		}
 		if (drain())
 			return 1;
-		alarm(0);
+		e72rr_alarm(0);
 		if (msg_trace)
 			msg_trace_flush();
 		probe_flush();	/* the probe ring is only filled while the message trace is armed */
@@ -1967,9 +2062,14 @@ static int serve(unsigned seconds)
 	return 0;
 }
 
-int main(int argc, char **argv)
+static int e5rt_main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);	/* e72-linux: a log file keeps the last lines before a fault */
+	/* e72-linux: E5RT_REC=<file> records the live mode, "--replay <file>" replays a recording with
+	   the recorded argv and settings (e72rr.h); first, so the replay pins glibc's guard before use */
+	int rr = e72rr_init(&argc, &argv);
+	if (rr)
+		return rr;
 	if (getenv("E5RT_FIFO")) {	/* e72-linux: GSM/GPRS answers the DSP every 20 ms block */
 		struct sched_param sp = {.sched_priority = atoi(getenv("E5RT_FIFO"))};
 		if (sp.sched_priority < 1 || sp.sched_priority > 50 || sched_setscheduler(0, SCHED_FIFO, &sp))
@@ -2012,7 +2112,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: e5rt <images dir> [--dsp-selftest | --dsp-tx-selftest | --mdi <dev> [--probe dev:res] [--seconds n, 0 = forever] [--backend /dev/rapuyama-isi]]\n");
 		return 2;
 	}
-	setvbuf(stdout, NULL, _IONBF, 0);
+	/* e72-linux: stdout stays line-buffered (above; upstream made it unbuffered here: one write()
+	   per printf piece on the phone) */
 	stack_t alt = {.ss_sp = altstack, .ss_size = sizeof(altstack)};
 	sigaltstack(&alt, NULL);
 	struct sigaction sa = {.sa_sigaction = failure, .sa_flags = SA_SIGINFO | SA_ONSTACK};
@@ -2021,11 +2122,8 @@ int main(int argc, char **argv)
 	sigaction(SIGBUS, &sa, NULL);
 	sigaction(SIGALRM, &sa, NULL);
 	pool_dump = getenv("E5RT_POOL_DUMP");
-	/* e72-linux: on the altstack too: SIGTERM can come while firmware runs on a task stack in DATA
-	   (task 0x2f has 0x68 bytes), its frame would be written under the firmware sp */
-	struct sigaction st = {.sa_handler = pool_dump ? terminate : hs_term, .sa_flags = SA_ONSTACK};
-	sigaction(SIGTERM, &st, NULL);	/* else: leave the serve loop and print the summary */
-	alarm(15);
+	stop_signals(pool_dump ? terminate : hs_term);	/* else: leave the serve loop and print the summary */
+	e72rr_alarm(15);
 
 	image(argv[1], "10480000.bin", CODE, CODE_SIZE);
 #if FW_E72
@@ -2144,7 +2242,7 @@ int main(int argc, char **argv)
 			if (!strcmp(argv[i], "--backend"))
 				packet_device = argv[i + 1];
 		}
-		alarm(0);
+		e72rr_alarm(0);
 		if (isi_sim_embedded())
 			isi_sim_attach();
 		if (os_live)
@@ -2152,7 +2250,7 @@ int main(int argc, char **argv)
 #if MEAS_TAP
 		meas_tap_init();	/* E5RT_MEAS_TAP=<file|fifo>, off by default */
 #endif
-		return live(argv[3], probe_dev, probe_res, seconds, packet_device);
+		return live(argv[3], probe_dev, probe_res, seconds, packet_device);	/* e72-linux: END in main */
 	}
 	if (identity_test)
 		return isi_identity_selftest();
@@ -2335,4 +2433,14 @@ int main(int argc, char **argv)
 	}
 	puts("E5 native ARM firmware: 100 MTC version request/reply/free cycles passed");
 	return 0;
+}
+
+/* e72-linux: every return of the runtime, an early one too (bad IMEI file, setup errors), ends a
+ * recording with END "main returned <status>"; a replay compares its own return with it (e72rr.h).
+ * Other modes: e72rr_end does nothing. */
+int main(int argc, char **argv)
+{
+	int r = e5rt_main(argc, argv);
+	e72rr_end(RR_END_RETURN, r);
+	return r;
 }
