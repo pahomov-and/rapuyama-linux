@@ -395,8 +395,112 @@ static void Calibrate(RRunBlob& aDev){
 }
 #endif
 
+#ifdef RB_AUTOSTART
+// Boot policy at power-on (e72-linux). The startup list item [e1000072].rsc makes Symbian's starter run
+// this exe at every boot. The first run since power-on is that start: it creates a marker on the RAM drive
+// D: (empty after every reboot) and runs within the first 2 minutes. Then:
+//   E:\linux\autoboot-once  deleted, Linux boots without a question. For unattended test loops: a Linux
+//                           that fails to come up resets the phone into Symbian, which then stays there.
+//   E:\linux\autoboot       "Boot Linux?" Linux / Symbian; Linux after 10 s without an answer.
+//   neither                 nothing: Symbian stays.
+// Either file may hold the seconds after power-on to wait first (default 40: Symbian brings the modem
+// up before the handoff). Any later run (from the menu) boots as before. Decisions go to
+// E:\linux\autoboot.log.
+_LIT(KRunMarker, "D:\\linuxe72.run");
+_LIT(KAutoOnce, "E:\\linux\\autoboot-once");
+_LIT(KAutoBoot, "E:\\linux\\autoboot");
+_LIT(KAutoLog, "E:\\linux\\autoboot.log");
+const TUint32 KAutoWindowMs=120000;
+
+static void AutoLog(TRefByValue<const TDesC8> aFmt, ...){
+	VA_LIST l;
+	VA_START(l, aFmt);
+	TBuf8<128> b;
+	b.FormatList(aFmt, l);
+	VA_END(l);
+	gFs.MkDirAll(KAutoLog);
+	RFile f;
+	TInt r=f.Open(gFs, KAutoLog, EFileWrite);
+	if(r==KErrNotFound){r=f.Create(gFs, KAutoLog, EFileWrite);}
+	if(r!=KErrNone){return;}
+	TInt end=0;
+	f.Seek(ESeekEnd, end);
+	f.Write(b);
+	f.Close();
+}
+
+static TInt ReadSecs(const TDesC& aName, TInt aDef){
+	RFile f;
+	if(f.Open(gFs, aName, EFileRead)!=KErrNone){return aDef;}
+	TBuf8<8> b;
+	TInt r=f.Read(b);
+	f.Close();
+	if(r!=KErrNone){return aDef;}
+	TInt v=0, n=0;
+	for(TInt i=0; i<b.Length() && b[i]>='0' && b[i]<='9'; ++i, ++n){v=v*10+(b[i]-'0');}
+	return (n>0 && v<=600) ? v : aDef;
+}
+
+// RNotifier query with a deadline: the button (0 = first) or -1 when nobody answered in time
+static TInt AskTimeout(const TDesC& aLine1, const TDesC& aLine2, const TDesC& aBut1, const TDesC& aBut2, TInt aSecs){
+	RNotifier n;
+	if(n.Connect()!=KErrNone){return -1;}
+	TInt button=-1;
+	TRequestStatus s, ts;
+	n.Notify(aLine1, aLine2, aBut1, aBut2, button, s);
+	RTimer t;
+	TBool timer=(t.CreateLocal()==KErrNone);
+	if(timer){
+		t.After(ts, TTimeIntervalMicroSeconds32(aSecs*1000000));
+		User::WaitForRequest(s, ts);
+	}else{
+		User::WaitForRequest(s);
+	}
+	if(s==KRequestPending){
+		n.NotifyCancel();
+		User::WaitForRequest(s);
+		button=-1;
+	}else if(timer){
+		t.Cancel();
+		User::WaitForRequest(ts);
+	}
+	if(timer){t.Close();}
+	n.Close();
+	return (s.Int()==KErrNone) ? button : -1;
+}
+
+// ETrue: go on and boot Linux; EFalse: stay in Symbian
+static TBool AutoStart(){
+	TUint32 tick=User::NTickCount();
+	RFile m;
+	TInt mr=m.Create(gFs, KRunMarker, EFileWrite);
+	if(mr==KErrNone){m.Close();}
+	if(mr==KErrAlreadyExists || tick>KAutoWindowMs){return ETrue;}   // a later run: from the menu
+	TBool once=Exists(KAutoOnce), every=Exists(KAutoBoot);
+	if(!once && !every){
+		AutoLog(_L8("tick=%u: at boot, no autoboot file: Symbian\n"), tick);
+		return EFalse;
+	}
+	TInt secs=ReadSecs(once ? KAutoOnce() : KAutoBoot(), 40);
+	if(once){gFs.Delete(KAutoOnce);}
+	TInt left=secs*1000-(TInt)User::NTickCount();
+	if(left>0){User::After(TTimeIntervalMicroSeconds32(left*1000));}
+	if(once){
+		AutoLog(_L8("tick=%u: at boot, autoboot-once (%d s): Linux\n"), User::NTickCount(), secs);
+		return ETrue;
+	}
+	TInt b=AskTimeout(_L("Boot Linux?"), _L("Linux starts in 10 s"), _L("Linux"), _L("Symbian"), 10);
+	AutoLog(_L8("tick=%u: at boot, autoboot (%d s), answer %d: %s\n"), User::NTickCount(), secs, b,
+		b==1 ? "Symbian" : "Linux");
+	return b!=1;
+}
+#endif
+
 GLDEF_C TInt E32Main(){
 	if(gFs.Connect()!=KErrNone){return KErrGeneral;}
+#ifdef RB_AUTOSTART
+	if(!AutoStart()){FSCLOSE(); return KErrNone;}
+#endif
 	if(gLog.Replace(gFs, KLog, EFileWrite)!=KErrNone){
 #ifdef RB_E5
 		// no card in the phone (E: is the card on the E5) or it is read-only

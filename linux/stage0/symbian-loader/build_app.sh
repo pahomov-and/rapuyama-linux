@@ -21,6 +21,8 @@
 #     ./build_app.sh linux3g boot_app.cpp 0xe100006c -> the 3G launcher:
 #     E:\e5-3g.dtb, the 3G guide (linux/initramfs/e5-mobile.txt, embedded
 #     as e5_mobile_txt.h) -> E:\linux\3G-README.txt, IMEI/APN file dialog
+#   AUTOSTART=1 (with CAPTION) -> also private\101f875a\import\[uid].rsc: the starter runs the exe at
+#     every Symbian boot (the app decides itself whether to do anything, see boot_app.cpp RB_AUTOSTART)
 #   EXE_CAPS=all-tcb ./build_app.sh ...  -> exe without TCB (needed to load a
 #     rom dll that lacks TCB, e.g. wlanhwinit.dll). default all
 set -e
@@ -121,6 +123,7 @@ if [ -n "$CAPTION" ]; then
 	if [ -n "$ICON" ]; then
 		cp "$ICON" "$W/icon.svg"; ARGS+=(/w/icon.svg)
 	fi
+	[ -z "$AUTOSTART" ] || ARGS+=(--autostart)   # AUTOSTART=1: Symbian's startup list runs the exe at boot
 	podman run --rm -v "$ROOT/tools/src/ensymble:/ensroot:ro,Z" \
 		-v "$DRV/sis/mkappres.py:/ens/mkappres.py:ro,Z" -v "$W:/w:Z" \
 		docker.io/library/python:2.7 "${ARGS[@]}"

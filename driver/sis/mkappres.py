@@ -2,13 +2,18 @@
 # makes them (python 2.7, ensymble's own rscfile/miffile). used by
 # linux/stage0/symbian-loader/build_app.sh when CAPTION= is set; the default
 # path there (patched ptdump template, 6-char name, no icon) is unchanged.
-# usage: python mkappres.py <ensymble dir> <approot> <name> <uid> <caption> [icon.svg]
+# usage: python mkappres.py <ensymble dir> <approot> <name> <uid> <caption> [icon.svg] [--autostart]
+#   --autostart: also the startup list item [<uid>].rsc in private\101f875a\import (Symbian's starter
+#   runs the exe at every boot), as ensymble's py2sis --autostart makes it
 import os, sys
 sys.path.insert(0, os.path.join(sys.argv[1], "ensymble", "utils"))
 import rscfile, miffile
 
 ens, root, name, uid, caption = sys.argv[1:6]
-icon = sys.argv[6] if len(sys.argv) > 6 else ""
+rest = sys.argv[6:]
+autostart = "--autostart" in rest
+rest = [a for a in rest if a != "--autostart"]
+icon = rest[0] if rest else ""
 uid = int(uid, 0)
 caption = caption.decode("utf-8")
 base = u"%s_0x%08x" % (name, uid)
@@ -45,4 +50,12 @@ if icon:
 	mw = miffile.MIFWriter()
 	mw.addfile(open(icon, "rb").read())
 	write("resource/apps/%s_aif.mif" % base, mw.tostring())
-print("resources: %s caption '%s' icon %s" % (base, caption.encode("utf-8"), icon or "none"))
+if autostart:
+	# STRUCT STARTUP_ITEM_INFO (startupitem.rh): version, executable_name, recovery policy (none),
+	# then the fields py2sis writes as zero. "!:" = the drive the package is installed to
+	rw = rscfile.RSCWriter(uid2=0, offset="    ")
+	rw.addresource(rscfile.Resource(["BYTE", "LTEXT", "WORD", "LONG", "BYTE", "BYTE"],
+		0, u"!:\\sys\\bin\\%s.exe" % base, 0, 0, 0, 0))
+	write("private/101f875a/import/[%08x].rsc" % uid, rw.tostring())
+print("resources: %s caption '%s' icon %s%s" % (base, caption.encode("utf-8"), icon or "none",
+	autostart and ", autostart" or ""))
