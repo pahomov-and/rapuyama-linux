@@ -20,6 +20,19 @@ BB=/bin/busybox
 		$BB ln -s /card/linux/dropbear /etc/dropbear
 		[ -f /card/linux/authorized_keys ] && { $BB cp /card/linux/authorized_keys /root/.ssh/; $BB chmod 700 /root /root/.ssh; $BB chmod 600 /root/.ssh/authorized_keys; }
 		k "card mounted on /card"
+		# no rtc: LinuxE72 writes symbian's clock right before the handoff
+		# ("<unix utc> <utc offset s>"); + our uptime = now. ntp fixes it later
+		if [ -f /card/linux/e72-time ] && read -r t off < /card/linux/e72-time; then
+			up=$($BB cut -d. -f1 /proc/uptime)
+			$BB date -u -s "@$((t + up))" >/dev/null && k "clock from symbian: $($BB date)"
+			$BB rm -f /card/linux/e72-time   # stale next time (a boot via another loader)
+			# TZ as a POSIX string (sign inverted: utc+2 = "<+02>-2"), unless the user set one
+			if [ ! -s /etc/TZ ] || [ -f /etc/TZ.e72auto ]; then
+				h=$((off / 3600)); m=$(((off % 3600) / 60)); m=${m#-}
+				[ "$m" -gt 0 ] && hm="$((-h)):$m" || hm="$((-h))"
+				printf '<%+03d>%s\n' "$h" "$hm" > /etc/TZ && : > /etc/TZ.e72auto
+			fi
+		fi
 	else
 		k "no card: nothing is saved across boots"
 	fi

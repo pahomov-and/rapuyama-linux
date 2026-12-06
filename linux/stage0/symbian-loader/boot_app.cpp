@@ -591,6 +591,24 @@ GLDEF_C TInt E32Main(){
 	// a period, see docs/modem-reset-findings.md for the E6 method)
 	Lf(_L8("handoff symbian tick=%u ms\n"), User::NTickCount());
 #endif
+#ifdef RB_E72
+	// the E72 has no rtc for linux: hand over symbian's clock as
+	// E:\linux\e72-time = "<unix utc seconds> <utc offset seconds>", written
+	// last so it is seconds old at the handoff; e72-boot.sh adds the linux
+	// uptime and sets the date (ntp corrects it later when there is wlan)
+	{
+		TTime now; now.UniversalTime();
+		TTimeIntervalSeconds s;
+		TInt tr=now.SecondsFrom(TTime(TDateTime(1970, EJanuary, 0, 0, 0, 0, 0)), s);
+		if(tr==KErrNone){
+			TBuf8<32> t;
+			t.Format(_L8("%d %d\n"), s.Int(), User::UTCOffset().Int());
+			gFs.MkDirAll(KWlanDir);
+			tr=WriteFile(_L("E:\\linux\\e72-time"), t, KNullDesC8);
+		}
+		Lf(_L8("time write=%d\n"), tr);
+	}
+#endif
 	L(_L8("about-to-Boot (one-way)\n"));
 	gLog.Close(); FSCLOSE();
 	TInt rb=dev.Boot(KZOff, KDtbOff, 0xFFFFFFFFu, 0); // returns only on error
