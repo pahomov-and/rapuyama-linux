@@ -2169,6 +2169,37 @@ static int e5rt_main(int argc, char **argv)
 		fprintf(stderr, "snapshot not idle (current task %02x)\n", ((uint8_t *)(uintptr_t)SCHED)[2]);
 		return 1;
 	}
+#if FW_E72
+	/* e72-linux: a task an interrupt preempted under Symbian at the moment of the snapshot. Its saved
+	 * stack goes switch -> schedule -> E72_PREEMPT (c63c1a0a, the preemption entry), and that returns
+	 * into Symbian's interrupt exit code, which is not here: the first time the task runs, it jumps
+	 * there (rec/013: task 04, return 8009d3e8, SIGSEGV 9 s after radio on). Every other snapshot
+	 * (rec/001..012, 014) had none. Refuse the snapshot: only a reboot takes a new one. */
+	{
+		unsigned bad = 0;
+		for (unsigned t = 0; t < 48; t++) {
+			uint32_t sp = *(const uint32_t *)(uintptr_t)(E72_TCB + t * 0x14 + 8);
+			if (sp < DATA || sp > DATA + DATA_SIZE - 26 * 4 || (sp & 3))
+				continue;	/* 0x2f: the Symbian SP; unused slots */
+			const uint32_t *w = (const uint32_t *)(uintptr_t)sp;
+			for (unsigned k = 0; k < 24; k++) {
+				if (w[k] != ((E72_PREEMPT + 0xa) | 1))	/* the return after bl schedule */
+					continue;
+				uint32_t ret = w[k + 2];	/* pop {r4, pc} of E72_PREEMPT */
+				int fw = ret >= 0xc6300000u && ret < E72_CODE_END;
+				fprintf(stderr, "snapshot: task %02x was preempted by an interrupt (sp %08x), it resumes at %08x%s\n",
+					t, sp, ret, fw ? "" : " outside the firmware (Symbian interrupt exit)");
+				if (!fw)
+					bad++;
+				break;
+			}
+		}
+		if (bad) {
+			fprintf(stderr, "snapshot unusable: %u task(s) would return into Symbian code; reboot the phone for a new snapshot\n", bad);
+			return 3;
+		}
+	}
+#endif
 	/* I/O windows the firmware may touch: private anonymous pages, no hardware */
 	region(0xc6018000, 0x4000);	/* SRAM, MDI rings */
 	region(0xc6024000, 0x2000);	/* crypto */

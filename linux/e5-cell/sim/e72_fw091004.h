@@ -48,6 +48,8 @@
 #define E72_STACK_GUARDS	0xc667f050u	/* C E5 c6672564 */
 #define E72_TASK_TABLE		0xc667f50cu	/* C E5 c6672a20, 48 x 16 */
 #define E72_SCHED		0xc6836204u	/* C E5 c6835c3c */
+#define E72_TCB			0xc68362f0u	/* I sched+0xec: 48 x 0x14, +8 = saved SP (isasw-e72-map.md) */
+#define E72_PREEMPT		0xc63c1a0au	/* I preemption entry from an interrupt: irq off, schedule, return (rec/013) */
 #define E72_HOST_QUEUE		0xc6836e00u	/* I E5 c6836838 (queue array c6836820 + 0x2f * 0x20) */
 #define E72_TASK26_ENTRY	0xc63cf939u	/* C E5 c63ca065 */
 #define E72_TASK28_ENTRY	0xc632aac1u	/* C E5 c6329389 */
