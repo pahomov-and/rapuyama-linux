@@ -5,6 +5,8 @@
  * create, link configure (plain), context configure (IPv4, APN), activate + pipe enable (no wait between).
  * Prints the interface, IP and DNS from GPDS_CONTEXT_ACTIVATE_IND, then keeps the pipe
  * (and the netdev) until killed. Needs e5rt live with --backend and a registered modem.
+ * E72: exits 3 ("CONTEXT LOST: ...") when the network deactivates the context, detaches, or the pipe
+ * goes away; e72-gprsd (e72-linux utils/) then starts a new connection.
  *   e5gprs <apn> */
 #include <errno.h>
 #include <fcntl.h>
@@ -347,13 +349,39 @@ int main(int argc, char **argv)
 	printf("CONTEXT ACTIVE on %s\n", ifname);
 	signal(SIGTERM, on_signal);
 	signal(SIGINT, on_signal);
+	int lost = 0;
 	while (!stop) {	/* keep the pipe, report GPDS indications */
-		struct pollfd w = {.fd = dg, .events = POLLIN};
-		if (poll(&w, 1, 1000) > 0) {
+		/* E72 (e72-gprsd restarts the connection): leave with exit 3 once the context is gone, i.e.
+		   GPDS_CONTEXT_DEACTIVATE_IND (0x0d) for our context, GPDS_DETACH_IND (0x18), or the pipe end
+		   point hung up (the firmware removed the pipe) */
+		struct pollfd w[2] = {{.fd = dg, .events = POLLIN}, {.fd = gprs, .events = 0}};
+		if (poll(w, 2, 1000) > 0) {
+			if (w[1].revents & (POLLHUP | POLLERR)) {
+				printf("CONTEXT LOST: pipe end point hung up\n");
+				lost = 1;
+				break;
+			}
+			if (!(w[0].revents & POLLIN))
+				continue;
 			n = recvfrom(dg, r, sizeof(r), 0, (struct sockaddr *)&from, &fl);
 			if (n > 0)
 				dump("ind", r, n);
+			if (n >= 3 && from.spn_resource == PN_GPDS && r[1] == 0x0d && r[2] == cid) {
+				printf("CONTEXT LOST: deactivated by the network, cause %02x\n", n > 3 ? r[3] : 0);
+				lost = 1;
+				break;
+			}
+			if (n >= 2 && from.spn_resource == PN_GPDS && r[1] == 0x18) {
+				printf("CONTEXT LOST: detached\n");
+				lost = 1;
+				break;
+			}
 		}
+	}
+	if (lost) {
+		close(gprs);
+		close(pep);
+		return 3;
 	}
 	const uint8_t deact[] = {0x0b, cid};
 	request(0, PN_GPDS, 0, deact, sizeof(deact), 0x0c, r, 5000);
