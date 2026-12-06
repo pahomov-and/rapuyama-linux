@@ -204,6 +204,10 @@ while [ $n -lt 20 ]; do
 	kill -0 $rt 2>/dev/null || exit 0
 	$SLEEP 5
 done
+# sound (e72-linux utils/e72-audio-start.sh): the snd-aloop card, the ACodec clock and e72-audiod, which
+# feeds ALSA playback into the modem DSP; here, once the runtime has served the DSP for a while (the
+# DSP works without a SIM or a network too)
+[ -x "$CELL/e72-audio-start.sh" ] && "$CELL/e72-audio-start.sh" > "$RUN/audio.log" 2>&1 && log "sound: e72-audiod started"
 [ -n "$reg" ] || { state not-registered "no network after 20 tries (SIM, coverage?)"; exit 0; }
 "$pnping" --send 0a 3600 > /dev/null 2>&1
 state registered
