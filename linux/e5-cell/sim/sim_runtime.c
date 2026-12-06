@@ -208,10 +208,18 @@ static uint32_t pmic_read(uint32_t dev,uint32_t reg,uint32_t bits){
 	return request.value&((1U<<(bits+1))-1);
 }
 static volatile int watchdog_reported;
+static volatile unsigned owned_writes,owned_reported;
 static uint32_t pmic_write(uint32_t dev,uint32_t reg,uint32_t bits,uint32_t value){
 	if(bits>15){fatal("invalid PMIC width");}
 	if(embedded_mode && dev==1 && reg==0x17 && bits==15 && value==0x20){
 		if(!watchdog_reported){watchdog_reported=1;}	/* firmware task stack: printed by isi_sim_service */
+		return 1;
+	}
+	/* e72-linux: Gazoo PWMs (dev 2 reg 5 = channel 0, the E72 screen light; reg 0xa = channel 1) and
+	   the vibra bridge (dev 2 reg 0x10) belong to Linux (e72-lights, the vibra driver): the firmware's
+	   light/vibra HALs are answered without touching the PMIC (phone 2026-12-04: 2.05 = c950) */
+	if(embedded_mode && dev==2 && (reg==0x05 || reg==0x0a || reg==0x10)){
+		owned_writes++;
 		return 1;
 	}
 	struct isi_sim_pmic request={dev,reg,value&((1U<<(bits+1))-1),1};
@@ -435,6 +443,7 @@ void isi_sim_attach(void){
 
 void isi_sim_service(void){
 	if(watchdog_reported==1){fprintf(stderr,"PMIC watchdog feed delegated to Linux\n");watchdog_reported=2;}
+	if(owned_writes && !owned_reported){fprintf(stderr,"PMIC light/vibra writes left to Linux\n");owned_reported=1;}
 	if(!embedded_mode){return;}
 	apdu_trace_flush();
 	timer_service();
