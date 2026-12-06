@@ -62,9 +62,17 @@ grep -q '^rapuyama_sim ' /proc/modules || insmod "$CELL/rapuyama_sim.ko" || { st
 while [ "$(up)" -lt 60 ]; do $SLEEP 2; done
 ip link set phonet0 up
 
+# debug (e72-linux): E:\linux\cell\debug.env with E5RT_*=value lines (e.g. E5RT_TX_DUMP=1) turns the
+# runtime's own traces on for this boot: no E5RT_QUIET, bigger log
+QUIET=E5RT_QUIET=1 DBG_ENV=
+if [ -r "$CELL/debug.env" ]; then
+	DBG_ENV=$(tr -d '\r' < "$CELL/debug.env" | grep -E '^E5RT_[A-Z0-9_]+=[^ ]*$' | tr '\n' ' ')
+	QUIET= LOG_MAX=4194304 LOG_KEEP=1048576
+	log "debug env: $DBG_ENV"
+fi
 # own session (CPU autogroup) + nice -10, like the E5 (DSP answers within its 1 s budget at boot)
 cp "$CELL/e72rt" "$RUN/e72rt" && chmod 700 "$RUN/e72rt"	# run from tmpfs: vfat exec bits depend on the mount options
-setsid nice -n -10 env -i PATH="$PATH" E5RT_QUIET=1 E5RT_IMEI_FILE="$RUN/imei" \
+setsid nice -n -10 env -i PATH="$PATH" $QUIET $DBG_ENV E5RT_IMEI_FILE="$RUN/imei" \
 	E5RT_SIM_DEVICE=/dev/rapuyama-sim E5RT_OS_CLOCK=1 \
 	${MEAS:+E5RT_MEAS_TAP="$MEAS"} ${MEAS_FILTER:+E5RT_MEAS_FILTER="$MEAS_FILTER"} \
 	"$RUN/e72rt" "$IMG" --mdi /dev/rapuyama-mdi --backend /dev/rapuyama-isi --seconds 0 \
@@ -94,12 +102,21 @@ grep -q 'SBIF RAM drives' "$RUN/e72rt.log" && rm -f "$IMG"/*.bin
 $SLEEP 5
 pnping=$RUN/pnping
 cp "$CELL/pnping" "$pnping" && chmod 700 "$pnping"
+# GSM needs an idle DSP at the handoff: boot Linux from Symbian's "Offline" profile, the modem is then
+# RF_INACTIVE (MTC 0x0a); switch the radio on from here once the runtime serves ISI (e72-linux,
+# docs/mobile.md). MTC_STATE_REQ does not persist; GSS (network mode) is never written.
+case "$("$pnping" --send 15 020000 2>&1)" in
+*"42 65 0a "*)
+	"$pnping" --send 15 010100 > /dev/null 2>&1
+	log "radio on (MTC normal, was offline)" ;;
+esac
 reg=
 n=0
 while [ $n -lt 20 ]; do
 	n=$((n + 1))
 	case "$("$pnping" --send 0a e000 2>&1)" in
 	*"42 e1 00 "*" 00 24 00 "*|*"42 e1 00 "*" 00 24 01 "*) reg=1; break ;;
+	*"42 e1 00 "??" 00 "??" 00 "*|*"42 e1 00 "??" 00 "??" 01 "*) reg=1; break ;;	# E72: sub-block length differs
 	esac
 	kill -0 $rt 2>/dev/null || exit 0
 	$SLEEP 5
