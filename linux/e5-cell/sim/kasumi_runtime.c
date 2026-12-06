@@ -126,6 +126,14 @@ void isi_kasumi_patches(void){
 	if(memcmp((void *)FW(0xc6655aac, E72_KASUMI_F8_BATCH),batch_entry,sizeof(batch_entry))){fprintf(stderr,"unsupported KASUMI f8 batch\n");_Exit(1);}
 	*(uint16_t *)FW(0xc6655426, E72_KASUMI_SELECTOR)=0x46c0;
 	*(uint16_t *)FW(0xc6655508, E72_KASUMI_F9_BLO)=0x46c0;
+#ifdef E72_FW091004
+	/* GPRS GEA3 wrapper c665cc73 (called from the LLC code c6526xxx): blocks < 0x1400 bits take the
+	 * hardware path (semaphore 3 + crypto engine; in the runtime it spins on the semaphore until
+	 * SIGALRM, phone 2026-12-04), longer ones the firmware's own software path c665d736 (key
+	 * schedule c665d3f2 + cipher c665d37e only). NOP the blo at c665ccbc: always software. */
+	if(*(uint16_t *)0xc665ccbcu!=0xd308){fprintf(stderr,"unsupported GEA selector\n");_Exit(1);}
+	*(uint16_t *)0xc665ccbcu=0x46c0;
+#endif
 	static const unsigned char bl9[]={0x00,0xf0,0xf9,0xfc},bl8[]={0x00,0xf0,0x0e,0xfd};	/* bl c6655f12 / bl c6655e58 */
 	if(memcmp((void *)FW(0xc665551c, E72_KASUMI_BL9_SITE),bl9,4) || memcmp((void *)FW(0xc6655438, E72_KASUMI_BL8_SITE),bl8,4)){fprintf(stderr,"unsupported KASUMI software calls\n");_Exit(1);}
 	isi_thumb_redirect((void *)FW(0xc6655524, E72_KASUMI_HW_BLOCK9),(uintptr_t)f9_soft);thumb_bl(FW(0xc665551c, E72_KASUMI_BL9_SITE),FW(0xc6655524, E72_KASUMI_HW_BLOCK9));	/* veneers in the dead hardware blocks */
