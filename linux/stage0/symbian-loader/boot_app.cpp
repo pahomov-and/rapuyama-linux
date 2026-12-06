@@ -140,6 +140,51 @@ static TInt WriteFile(const TDesC& aName, const TDesC8& aData, const TDesC8& aTa
 	return r;
 }
 
+#ifdef RB_E72
+// E72: the firmware is the E5's (same length and crc), but wlanhwinit.dll is another build, so the blobs
+// sit elsewhere in its code (demand-paged rom: reading through the pointer pages it in). The firmware is
+// found by the crc of its first 64 bytes and checked whole; the nvs (the E5 rom's, by its crc) is looked
+// for in the 16 KB before it (on the E5 it is 0x475 bytes before). Nothing of the blobs is in this code,
+// only checksums. The phone's own MAC comes from the modem (WlanMacFile), as on the E5.
+const TUint32 KFwHeadCrc=0x0128d003u;	// crc32 of the first 64 bytes of the firmware
+static TUint32 gCrcTab[256];
+static TUint32 CrcRaw(const TUint8* aP, TInt aN){
+	if(!gCrcTab[1]){
+		for(TUint32 i=0;i<256;++i){
+			TUint32 c=i;
+			for(TInt k=0;k<8;++k){c=(c>>1)^(0xedb88320u&(0u-(c&1)));}
+			gCrcTab[i]=c;
+		}
+	}
+	TUint32 c=0xffffffffu;
+	for(TInt i=0;i<aN;++i){c=gCrcTab[(c^aP[i])&0xff]^(c>>8);}
+	return ~c;
+}
+
+static void WlanRomFiles(){
+	// TRomImageHeader: [2] uid3, [5] iCodeAddress, [7] iCodeSize
+	const TUint32* h=(const TUint32*)gFs.IsFileInRom(KWlanDll);
+	if(!h){L(_L8("wlan: no wlanhwinit.dll in the rom\n")); return;}
+	const TUint8* code=(const TUint8*)h[5];
+	TInt size=(TInt)h[7];
+	Lf(_L8("wlan: wlanhwinit.dll uid3=%08x code=%08x size=%x\n"), h[2], h[5], h[7]);
+	if(h[2]!=KWlanUid3 || size<KFwLen){L(_L8("wlan: unexpected dll\n")); return;}
+	TInt fw=-1;
+	for(TInt i=0; i+KFwLen<=size; ++i){
+		if(CrcRaw(code+i, 64)==KFwHeadCrc && CrcRaw(code+i, KFwLen)==KFwCrc){fw=i; break;}
+	}
+	if(fw<0){L(_L8("wlan: firmware not found in the dll\n")); return;}
+	TInt nvs=-1;
+	for(TInt i=(fw>0x4000 ? fw-0x4000 : 0); i+KNvsLen<=fw; ++i){
+		if(CrcRaw(code+i, KNvsLen)==KNvsCrc){nvs=i; break;}
+	}
+	Lf(_L8("wlan: firmware at +%x, nvs at +%x\n"), fw, nvs);
+	Lf(_L8("wlan: fw write=%d\n"), WriteFile(KWlanFw, TPtrC8(code+fw, KFwLen), KNullDesC8));
+	if(nvs<0){L(_L8("wlan: no nvs (retried at the next start)\n")); return;}
+	TBuf8<3> pad; pad.FillZ(3);
+	Lf(_L8("wlan: nvs write=%d\n"), WriteFile(KWlanNvs, TPtrC8(code+nvs, KNvsLen), pad));
+}
+#else
 static void WlanRomFiles(){
 	// TRomImageHeader: [2] uid3, [5] iCodeAddress, [7] iCodeSize. the rom is
 	// readable from user side (the wlan stack uses these blobs in place too)
@@ -160,6 +205,7 @@ static void WlanRomFiles(){
 	Lf(_L8("wlan: fw write=%d\n"), WriteFile(KWlanFw, fw, KNullDesC8));
 	Lf(_L8("wlan: nvs write=%d\n"), WriteFile(KWlanNvs, nvs, pad));
 }
+#endif
 
 // the request wlanhwinit.dll's ConstructL sends (rom 0x8092ca82), but every
 // wait with a timeout (ROM wlanhwinit waits forever). reference + phone
