@@ -22,6 +22,13 @@ static const struct { phys_addr_t base; size_t size; } reg[] = {
 static void *virt[ARRAY_SIZE(reg)];
 static struct debugfs_blob_wrapper blob[ARRAY_SIZE(reg)];
 static struct dentry *dir;
+/* e72-linux: the DSP's second buffer pool (V cb580000, pa 0x17c90000, 320 KB) uncached, for the
+ * runtime's refresh of what the DSP wrote there (GSM/GPRS: the firmware invalidates ranges in it;
+ * the cached view above can return stale lines) */
+#define POOL2_PA 0x17c90000
+#define POOL2_SIZE 0x50000
+static void *pool2;
+static struct debugfs_blob_wrapper pool2_blob;
 
 static int __init e72mem_init(void)
 {
@@ -42,6 +49,12 @@ static int __init e72mem_init(void)
 		snprintf(name, sizeof(name), "%08x", (u32)reg[i].base);
 		debugfs_create_blob(name, 0400, dir, &blob[i]);
 	}
+	pool2 = memremap(POOL2_PA, POOL2_SIZE, MEMREMAP_WC);
+	if (pool2) {
+		pool2_blob.data = pool2;
+		pool2_blob.size = POOL2_SIZE;
+		debugfs_create_blob("pool2", 0400, dir, &pool2_blob);
+	}
 	return 0;
 }
 
@@ -50,6 +63,8 @@ static void __exit e72mem_exit(void)
 	unsigned int i;
 
 	debugfs_remove_recursive(dir);
+	if (pool2)
+		memunmap(pool2);
 	for (i = 0; i < ARRAY_SIZE(reg); i++)
 		if (virt[i])
 			memunmap(virt[i]);

@@ -1111,6 +1111,11 @@ static struct { uint32_t ms, start, end; uint8_t head[16]; } inv_log[4096];
 static volatile unsigned inv_log_n;
 static unsigned inv_log_printed;
 static unsigned dsp_gets, dsp_get_errors, dsp_get_outside, dsp_get_ul_skips;
+/* e72-linux: the DSP's second pool (V cb580000, pa 0x17c90000, 0x50000): GSM/GPRS invalidates
+ * ranges there; refreshed from e72mem's uncached "pool2" view (read-only, pread) */
+static int pool2_fd = -2;
+static unsigned pool2_gets, pool2_errors;
+static uint32_t outside_last[2];
 static uint64_t dsp_get_bytes;
 __attribute__((used)) void dsp_get_c(uint32_t start, uint32_t end)
 {
@@ -1125,8 +1130,20 @@ __attribute__((used)) void dsp_get_c(uint32_t start, uint32_t end)
 	}
 	if (!dsp_get || mdi < 0)
 		return;
+	if (end >= start && start >= DSP_BUF + 0x80000u && end < DSP_BUF + 0xd0000u) {
+		if (pool2_fd == -2)
+			pool2_fd = open("/sys/kernel/debug/e72mem/pool2", O_RDONLY | O_CLOEXEC);
+		uint32_t n = end - start + 1;
+		if (pool2_fd < 0 || pread(pool2_fd, (void *)(uintptr_t)start, n, start - (DSP_BUF + 0x80000u)) != (ssize_t)n)
+			pool2_errors++;
+		else
+			pool2_gets++;
+		return;
+	}
 	if (end < start || start < DSP_BUF || end >= DSP_BUF + 0x80000u) {
 		dsp_get_outside++;
+		outside_last[0] = start;
+		outside_last[1] = end;
 		return;
 	}
 	/* c6658dcc is CleanInvalidate (host slot c63ec1f8): the firmware also calls it on the HSUPA
@@ -1581,6 +1598,7 @@ static int serve(unsigned seconds)
 			       (uint32_t)monotonic_ms(), dsp_gets, (unsigned long long)dsp_get_bytes, dsp_get_errors, dsp_get_outside, dsp_get_ul_skips, dch_d8, dl_tbs, dch_e8, dch_ul61, ul_puts,
 			       lat61[0], lat61[1], lat61[2], lat61[3], lat61[4], lat61[5], lat61_max,
 			       wake_rx[0], wake_rx[1], wake_rx[2], wake_rx[3], wake_rx[4], wake_rx[5], wake_rx_max, rx_gap_long, rx_gap_max);
+			printf("pool2 gets %u, errors %u; last outside %08x..%08x\n", pool2_gets, pool2_errors, outside_last[0], outside_last[1]);
 			lat61_max = wake_rx_max = rx_gap_max = 0;
 		}
 	}
