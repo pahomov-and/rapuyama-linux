@@ -12,6 +12,7 @@
 #include <string.h>
 #include "identity_runtime.h"
 #include "thumb_redirect.h"
+#include "fw_entry.h"
 
 #define READER FW(0xc636a06eu, E72_IDENTITY_READER)
 #define POOL_LO 0xc6b0002cu
@@ -40,7 +41,7 @@ static uint32_t read_identity(void *request,uint32_t *response){
 	if(!loaded || input<POOL_LO || input>POOL_HI-4 || output<POOL_LO || output>POOL_HI-12){return 0;}
 	memcpy(response+1,identity,sizeof(identity));*response=1;return 1;
 }
-/* runs on a firmware task stack (0x4b0 bytes for some tasks): no stdio here, isi_identity_report prints */
+/* runs inside a firmware task (its stack has 0x4b0 bytes for some; e72-linux: the hook stack): no stdio here, isi_identity_report prints */
 static volatile uint32_t item_last,item_count,item_reported;
 static uint32_t secure_item_size(uint32_t *request,uint32_t *response){
 	uintptr_t input=(uintptr_t)request;
@@ -68,7 +69,10 @@ void isi_identity_report(void){
 int isi_identity_attach(void){
 	static const unsigned char item_entry[]={0xfe,0xb5,0x05,0x46,0x0e,0x46,FW(0x9a,0x60),0x4c,FW(0x9b,0x5e),0x48,0xa0,0x60};
 	if(memcmp((void *)FW(0xc636a9e6u, E72_SECURE_ITEM_SIZE),item_entry,sizeof(item_entry))){return -1;}
-	isi_thumb_redirect((void *)FW(0xc636a9e6u, E72_SECURE_ITEM_SIZE),(uintptr_t)secure_item_size);
+	/* e72-linux: the three hooks are plain computation, but through veneers anyway: no C frame on
+	   the (small) firmware task stacks, and r1-r3 come back cleared (read_identity's copy would
+	   leave identity bytes there for the firmware to spill) */
+	isi_hook_redirect((void *)FW(0xc636a9e6u, E72_SECURE_ITEM_SIZE),(uintptr_t)secure_item_size,0);
 	static const unsigned char v2p_entry[]={0x70,0xb5,0x05,0x46,FW(0xb7,0xbf),0x4c,0x20,0x68};
 	static const unsigned char call_entry[]={0x0f,0xb4,0x10,0xb5,0xff,0xf7,0xec,0xef};
 	if(memcmp((void *)FW(0xc63ebfbau, E72_HOST_V2P),v2p_entry,sizeof(v2p_entry)) || memcmp((void *)FW(0xc636b908u, E72_SECURE_CALL),call_entry,sizeof(call_entry))){return -1;}
@@ -77,23 +81,22 @@ int isi_identity_attach(void){
 	   cb294000 in the Symbian boot, not mapped in e5rt). With no table the lookup c636969a
 	   returns -2 and the service returns -1 before any secure call. */
 	if(*(volatile uint32_t *)FW(0xc6831104u, E72_SECURE_TABLE_PTR)-0xcb000000u<0x1000000u){*(volatile uint32_t *)FW(0xc6831104u, E72_SECURE_TABLE_PTR)=0;}
-	isi_thumb_redirect((void *)FW(0xc636b908u, E72_SECURE_CALL),(uintptr_t)secure_entry);
+	isi_hook_redirect((void *)FW(0xc636b908u, E72_SECURE_CALL),(uintptr_t)secure_entry,0);
 	if(!loaded){return 0;}
 	void *entry=(void *)READER;
 	static const unsigned char expected[]={0x70,0xb5,0x06,0x46,0xe7,0x4d,0xe5,0x48,0x0c,0x46,0xa8,0x60};
 	if(memcmp(entry,expected,sizeof(expected))){return -1;}
-	isi_thumb_redirect(entry,(uintptr_t)read_identity);
+	isi_hook_redirect(entry,(uintptr_t)read_identity,0);
 	puts("factory identity provider attached; value not logged");return 0;
 }
 int isi_identity_selftest(void){
 	if(!loaded){fprintf(stderr,"identity selftest needs a test identity file\n");return 2;}
-	uint32_t (*reader)(void *,uint32_t *)=(void *)(READER|1);
 	uint32_t *request=(void *)(uintptr_t)(POOL_HI-0x40),*response=(void *)(uintptr_t)(POOL_HI-0x20);
 	unsigned char saved[0x40];memcpy(saved,request,sizeof(saved));
 	memset(request,0xa5,0x40);
-	int ok=reader(request,response)==1 && response[0]==1 && !memcmp(response+1,identity,8);
+	int ok=fw_enter2(READER|1,(uintptr_t)request,(uintptr_t)response)==1 && response[0]==1 && !memcmp(response+1,identity,8);
 	for(unsigned i=12;ok && i<0x20;i++){ok=((unsigned char *)response)[i]==0xa5;}
-	ok=ok && reader((void *)(uintptr_t)(POOL_LO-4),response)==0;
+	ok=ok && fw_enter2(READER|1,POOL_LO-4,(uintptr_t)response)==0;
 	memcpy(request,saved,sizeof(saved));
 	if(!ok){return 1;}
 	puts("native factory identity: E5 reader redirect, secure-pool bounds and 8-byte result passed; value not logged");return 0;

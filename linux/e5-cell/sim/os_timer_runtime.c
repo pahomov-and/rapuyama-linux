@@ -20,6 +20,7 @@
 #include <time.h>
 #include <poll.h>
 #include "thumb_redirect.h"
+#include "fw_entry.h"
 #include "os_timer_runtime.h"
 
 #define POOL 240u		/* copied timer pool slots */
@@ -111,7 +112,7 @@ static unsigned advance(uint64_t delta){
 	for(int selected;(selected=earliest_due(target))>=0;){
 		if(++fired>10000){invalid("callback budget exceeded");}
 		struct os_timer timer=timers[selected];timers[selected].active=0;
-		now=timer.deadline;counter();((void (*)(uint32_t))(uintptr_t)timer.callback)(timer.arg);
+		now=timer.deadline;counter();fw_enter1(timer.callback,timer.arg);
 	}
 	now=target;counter();return fired;
 }
@@ -141,40 +142,38 @@ void isi_os_timer_patches(void){
 		{FW(0xc63bba60, E72_TIMER_REMAINING),(uintptr_t)remaining},{FW(0xc63bbb9e, E72_TIMER_NEXT_REMAINING),(uintptr_t)next_remaining},
 		{FW(0xc63ba434, E72_OS_ELAPSED),(uintptr_t)elapsed},{FW(0xc63bb852, E72_OS_REBASE),(uintptr_t)rebase},
 	};
-	for(unsigned i=0;i<sizeof(entries)/sizeof(entries[0]);i++){isi_thumb_redirect((void *)entries[i][0],entries[i][1]);}
+	/* e72-linux: all read the clock (glibc clock_gettime): veneers onto the private hook stack */
+	for(unsigned i=0;i<sizeof(entries)/sizeof(entries[0]);i++){isi_hook_redirect((void *)entries[i][0],entries[i][1],0);}
 }
 
 int isi_os_timer_selftest(void){
-	void (*start)(uint32_t,uint32_t)=(void *)OS_START;
-	uint32_t (*stop)(uint32_t)=(void *)OS_STOP;
 	volatile unsigned char *state=(void *)(uintptr_t)(OS_TABLE+TEST_ID*28+0x12);
 	for(unsigned ticks=1;ticks<=100;ticks++){
-		start(TEST_ID,ticks);
+		fw_enter2(OS_START,TEST_ID,ticks);
 		if(next_remaining()!=ticks*5000 || advance(ticks*5000-1) || advance(1)!=1 || *state!=3 || next_remaining()){fprintf(stderr,"expiry %u: state %u\n",ticks,*state);return 1;}
 	}
 	for(unsigned ticks=1;ticks<=100;ticks++){
-		start(TEST_ID,ticks);advance(1);
-		if(stop(TEST_ID)>ticks || advance(ticks*5000) || next_remaining()){fprintf(stderr,"cancel %u\n",ticks);return 1;}
-		start(TEST_ID,ticks+1);
+		fw_enter2(OS_START,TEST_ID,ticks);advance(1);
+		if(fw_enter1(OS_STOP,TEST_ID)>ticks || advance(ticks*5000) || next_remaining()){fprintf(stderr,"cancel %u\n",ticks);return 1;}
+		fw_enter2(OS_START,TEST_ID,ticks+1);
 		if(advance((ticks+1)*5000)!=1 || *state!=3){fprintf(stderr,"rearm %u\n",ticks);return 1;}
 	}
-	uint32_t (*arm)(uint32_t,uint32_t,uint32_t)=(void *)FW(0xc63bb89d, (E72_TIMER_CREATE|1u));
-	uint32_t (*left)(uint32_t)=(void *)FW(0xc63bba61, (E72_TIMER_REMAINING|1u)),(*remove)(uint32_t)=(void *)FW(0xc63bb955, (E72_TIMER_CANCEL|1u));
+	const uint32_t arm=FW(0xc63bb89d, (E72_TIMER_CREATE|1u)),left=FW(0xc63bba61, (E72_TIMER_REMAINING|1u)),remove=FW(0xc63bb955, (E72_TIMER_CANCEL|1u));
 	uint32_t handles[POOL];
 	for(unsigned i=0;i<POOL;i++){
-		handles[i]=arm(1000000+i,BX_LR_CALLBACK,0);
-		if(handles[i]>=POOL || left(handles[i])!=1000000+i){fprintf(stderr,"arm %u\n",i);return 1;}
+		handles[i]=fw_enter3(arm,1000000+i,BX_LR_CALLBACK,0);
+		if(handles[i]>=POOL || fw_enter1(left,handles[i])!=1000000+i){fprintf(stderr,"arm %u\n",i);return 1;}
 		for(unsigned j=0;j<i;j++){if(handles[j]==handles[i]){return 1;}}
 	}
-	for(unsigned i=0;i<POOL;i++){if(remove(handles[i])!=1000000+i){fprintf(stderr,"remove %u\n",i);return 1;}}
+	for(unsigned i=0;i<POOL;i++){if(fw_enter1(remove,handles[i])!=1000000+i){fprintf(stderr,"remove %u\n",i);return 1;}}
 	if(next_remaining() || advance(2000000)){return 1;}
 	rebase();advance(0x100000000ULL+12345);
 	if(elapsed()!=(0x100000000ULL+12345)/5000){fprintf(stderr,"long clock\n");return 1;}
 	unsigned adopted=adopt(),active=0;
 	for(unsigned i=0;i<POOL;i++){active+=timers[i].active!=0;}
 	if(!adopted || active!=adopted){fprintf(stderr,"adopt %u active %u\n",adopted,active);return 1;}
-	unsigned handle=arm(10,BX_LR_CALLBACK,0);
-	if(remove(handle)!=10){return 1;}
+	unsigned handle=fw_enter3(arm,10,BX_LR_CALLBACK,0);
+	if(fw_enter1(remove,handle)!=10){return 1;}
 	active=0;for(unsigned i=0;i<POOL;i++){active+=timers[i].active!=0;}
 	if(active!=adopted){return 1;}
 	printf("native os timers: 100 expiries, 100 cancel/rearms, EABI, %u slots, long clock, adopted %u pending timers passed\n",POOL,adopted);return 0;
@@ -186,12 +185,12 @@ void isi_os_timer_attach(void){
 	live_clock=1;sync_clock();baseline=now;unsigned copied=adopt();
 	uint32_t config=*(uint32_t *)(uintptr_t)(SCHEDULER+0x20);
 	if(config<CODE_LO || config>CODE_HI-48*16 || *(uint32_t *)(uintptr_t)(config+ENERGY_TASK*16)!=FW(0xc6329389, E72_TASK28_ENTRY) || *(uint32_t *)(uintptr_t)(config+WATCHDOG_TASK*16)!=FW(0xc63ca065, E72_TASK26_ENTRY) || *(uint32_t *)(uintptr_t)(config+DSP_WATCHDOG_TASK*16)!=FW(0xc63c8b75, E72_TASK34_ENTRY)){invalid("unsupported task ownership");}
-	uint32_t (*stop)(uint32_t)=(void *)OS_STOP;unsigned energy=0,watchdogs=0;
+	unsigned energy=0,watchdogs=0;
 	for(unsigned i=0;i<IDS;i++){
 		const unsigned char *entry=os_entry(i);
 		if(entry[18]!=2){continue;}
-		if(entry[16]==ENERGY_TASK){stop(i);energy++;}
-		else if((i==WATCHDOG_ID && entry[16]==WATCHDOG_TASK) || (i==DSP_WATCHDOG_ID && entry[16]==DSP_WATCHDOG_TASK)){stop(i);watchdogs++;}
+		if(entry[16]==ENERGY_TASK){fw_enter1(OS_STOP,i);energy++;}
+		else if((i==WATCHDOG_ID && entry[16]==WATCHDOG_TASK) || (i==DSP_WATCHDOG_ID && entry[16]==DSP_WATCHDOG_TASK)){fw_enter1(OS_STOP,i);watchdogs++;}
 	}
 	printf("os timers attached: copied=%u linux energy=%u watchdogs=%u\n",copied,energy,watchdogs);
 }
@@ -209,17 +208,17 @@ unsigned int isi_os_timer_service(void){
 	if(!live_clock){return 0;}
 	for(unsigned i=0;i<IDS;i++){
 		const unsigned char *entry=os_entry(i);
-		if(entry[16]==ENERGY_TASK && entry[18]==2){((uint32_t (*)(uint32_t))OS_STOP)(i);}
+		if(entry[16]==ENERGY_TASK && entry[18]==2){fw_enter1(OS_STOP,i);}
 	}
 	/* offline (no DSP to answer task 34's request): its 1 s supervision would reset the firmware */
-	if(offline && os_entry(DSP_WATCHDOG_ID)[18]==2){((uint32_t (*)(uint32_t))OS_STOP)(DSP_WATCHDOG_ID);}
+	if(offline && os_entry(DSP_WATCHDOG_ID)[18]==2){fw_enter1(OS_STOP,DSP_WATCHDOG_ID);}
 	unsigned fired=0;
 	for(int selected;fired<64;fired++){
 		sync_clock();
 		if((selected=earliest_due(now))<0){break;}
 		struct os_timer timer=timers[selected];timers[selected].active=0;
 		if(trace){fprintf(stderr,"os timer fire: slot %d callback %08x arg %x at +%llu ms\n",selected,timer.callback,timer.arg,(unsigned long long)(now-baseline)/1000);}
-		((void (*)(uint32_t))(uintptr_t)timer.callback)(timer.arg);
+		fw_enter1(timer.callback,timer.arg);
 	}
 	return fired;
 }
@@ -227,8 +226,8 @@ unsigned int isi_os_timer_service(void){
 int isi_os_timer_live_selftest(void){
 	isi_os_timer_attach();
 	volatile unsigned char *state=(void *)(uintptr_t)(OS_TABLE+TEST_ID*28+0x12);
-	((void (*)(uint32_t,uint32_t))OS_START)(ENERGY_ID,1);
-	((void (*)(uint32_t,uint32_t))OS_START)(TEST_ID,1);
+	fw_enter2(OS_START,ENERGY_ID,1);
+	fw_enter2(OS_START,TEST_ID,1);
 	uint64_t started=now;unsigned fired=0;
 	while(now-started<100000 && *state!=3){poll(NULL,0,1);fired+=isi_os_timer_service();sync_clock();}
 	unsigned energy_state=os_entry(ENERGY_ID)[18];

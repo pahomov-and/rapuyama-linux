@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "thumb_redirect.h"
+#include "fw_entry.h"
 #include "kasumi_runtime.h"
 
 /* run fn(args[0..nargs-1]) on another stack (8-byte aligned top); args beyond 4 are passed on it */
@@ -120,6 +121,10 @@ static void thumb_bl(uint32_t site,uint32_t target){
 	uint16_t hi=0xf000|((off>>12)&0x7ff),lo=0xf800|((off>>1)&0x7ff);
 	*(uint16_t *)site=hi;*(uint16_t *)(site+2)=lo;
 }
+/* e72-linux: the selftests enter the firmware through fw_enter like the runtime (the software paths
+   above stay on call_on_stack: a private stack, the same in every run) */
+static void *allocate(unsigned size){return (void *)(uintptr_t)fw_enter1(FW(0xc63c646d, E72_FW_ALLOCATE),size);}
+static void release(void *p){fw_enter1(FW(0xc63c69bf, E72_FW_RELEASE),(uintptr_t)p);}
 void isi_kasumi_patches(void){
 	if(*(uint16_t *)FW(0xc6655426, E72_KASUMI_SELECTOR)!=0xd30a || *(uint16_t *)FW(0xc6655508, E72_KASUMI_F9_BLO)!=0xd30b){fprintf(stderr,"unsupported KASUMI selectors\n");_Exit(1);}
 	static const unsigned char batch_entry[]={0xff,0xb5,0x84,0xb0,0x00,0x24,0x00,0x28,0x05,0x46,0xa4,0x46};
@@ -145,20 +150,18 @@ int isi_kasumi_selftest(void){
 	const unsigned char key[]={0x5a,0xcb,0x1d,0x64,0x4c,0x0d,0x51,0x20,0x4e,0xa5,0xf1,0x45,0x10,0x10,0xd8,0x52};
 	const unsigned char plain[]={0xad,0x9c,0x44,0x1f,0x89,0x0b,0x38,0xc4,0x57,0xa4,0x9d,0x42,0x14,0x07,0xe8};
 	const unsigned char expected[]={0x9b,0xc9,0x2c,0xa8,0x03,0xc6,0x7b,0x28,0xa1,0x1a,0x4b,0xee,0x5a,0x0c,0x25};
-	void *(*allocate)(unsigned)=(void *)FW(0xc63c646d, E72_FW_ALLOCATE);
-	void (*release)(void *)=(void *)FW(0xc63c69bf, E72_FW_RELEASE);
-	void (*batch_entry)(void *,void *,unsigned,unsigned)=(void *)FW(0xc6655aad, (E72_KASUMI_F8_BATCH|1u));
+	const uint32_t batch_entry=FW(0xc6655aad, (E72_KASUMI_F8_BATCH|1u));
 	unsigned char *storage=allocate(96);if(!storage){return 1;}
 	uint32_t *batch=(void *)storage;
 	unsigned char *testkey=storage+48,*data=storage+64;
 	memcpy(testkey,key,16);memcpy(data,plain,sizeof(plain));data[15]=0xa5;
 	memset(storage,0,48);storage[0]=1;batch[1]=(uintptr_t)data;batch[2]=120;batch[3]=0xfa556b26;
-	batch_entry(batch,testkey,3,1);
+	fw_enter(batch_entry,(uintptr_t)batch,(uintptr_t)testkey,3,1);
 	if(memcmp(data,expected,15) || data[15]!=0xa5){fprintf(stderr,"UMTS f8 software mismatch\n");return 1;}
 	/* two records: the same message split at bit 56 must not continue the keystream (COUNT per record) */
 	memcpy(data,plain,sizeof(plain));
 	storage[0]=2;batch[1]=(uintptr_t)data;batch[2]=56;batch[3]=0xfa556b26;batch[4]=(uintptr_t)(data+7);batch[5]=64;batch[6]=0xfa556b26;
-	batch_entry(batch,testkey,3,1);
+	fw_enter(batch_entry,(uintptr_t)batch,(uintptr_t)testkey,3,1);
 	if(memcmp(data,expected,7) || !memcmp(data+7,expected+7,8)){fprintf(stderr,"UMTS f8 records mismatch\n");return 1;}
 	release(storage);
 	/* UIA1 f9 through the firmware entry c66554c7 (selector NOPed: its software path c6655f12 for
@@ -169,7 +172,7 @@ int isi_kasumi_selftest(void){
 		{"D42F682428201CAFCD9F97945E6DE7B7","B5924384328A4AE00B737109F8B6C8DD2B4DB63DD533981CEB19AAD52A5B2BC0",0x3EDC87E2,0xA4F2D8E2,1,254,0xA9DAF1FF},
 		{"FDB9CFDF28936CC483A31869D81B8FAB","5932BC0ACE2B0ABA33D8AC188AC54F346FAD10BF9DEE2920B43BD0C53A915CB7DF6CAA72053ABFF2",0x36AF6144,0x9838F03A,1,319,0x1537D316},
 	};
-	void (*f9)(const void *,uint32_t,const void *,uint32_t,uint32_t,void *,uint32_t,uint32_t)=(void *)FW(0xc66554c7, E72_KASUMI_F9);
+	const uint32_t f9=FW(0xc66554c7, E72_KASUMI_F9);	/* 8 arguments: 4 on the stack */
 	int bad=0;
 	for(unsigned t=0;t<3;t++){
 		unsigned char *m=allocate(128);if(!m){return 1;}
@@ -178,7 +181,8 @@ int isi_kasumi_selftest(void){
 		for(unsigned i=0;i<n;i++){unsigned b;sscanf(sets[t].msg+2*i,"%2x",&b);m[i]=b;}
 		for(unsigned i=0;i<16;i++){unsigned b;sscanf(sets[t].ik+2*i,"%2x",&b);ik[i]=b;}
 		*mac=0;
-		f9(m,sets[t].bits,ik,sets[t].count,sets[t].fresh,mac,sets[t].dir,1);
+		const uint32_t more[4]={sets[t].fresh,(uintptr_t)mac,sets[t].dir,1};
+		fw_entry((uintptr_t)m,sets[t].bits,(uintptr_t)ik,sets[t].count,f9,more,4);
 		uint32_t got=*mac,swapped=__builtin_bswap32(got);
 		fprintf(stderr,"UIA1 test set %u: firmware %08x (bytes %02x%02x%02x%02x), expected %08x\n",t+1,got,((unsigned char *)mac)[0],((unsigned char *)mac)[1],((unsigned char *)mac)[2],((unsigned char *)mac)[3],sets[t].mac);
 		if(got!=sets[t].mac && swapped!=sets[t].mac){bad=1;}
@@ -187,10 +191,10 @@ int isi_kasumi_selftest(void){
 	if(bad){fprintf(stderr,"UMTS f9 software mismatch\n");return 1;}
 	/* the traced single-message f8 wrapper c66553d5 (selector c6655426 NOPed: software c6655e58):
 	   data, bits, CK, COUNT-C; stack bearer, direction, algorithm (1 = UEA1) */
-	void (*f8_single)(void *,uint32_t,const void *,uint32_t,uint32_t,uint32_t,uint32_t)=(void *)FW(0xc66553d5, E72_KASUMI_F8_WRAPPER);
+	const uint32_t f8_single=FW(0xc66553d5, E72_KASUMI_F8_WRAPPER);	/* 7 arguments: 3 on the stack */
 	unsigned char *w=allocate(64);if(!w){return 1;}
 	memcpy(w+32,key,16);memcpy(w,plain,sizeof(plain));w[15]=0xa5;
-	f8_single(w,120,w+32,0xfa556b26,3,1,1);
+	fw_entry((uintptr_t)w,120,(uintptr_t)(w+32),0xfa556b26,f8_single,(const uint32_t[3]){3,1,1},3);
 	if(memcmp(w,expected,15) || w[15]!=0xa5){fprintf(stderr,"UMTS f8 wrapper mismatch\n");return 1;}
 	release(w);
 	{	/* stack depth of each path (task 0x0c has 0x468 bytes; phone xg15: its guard broke under data) */
@@ -213,8 +217,6 @@ int isi_kasumi_selftest(void){
  * data, bytes, Kc, 64, stack: input, direction) with the selector patched to the software path:
  * two passes restore the data, nothing outside the buffer changes, stack depth per call. */
 int isi_gea_selftest(void){
-	void *(*allocate)(unsigned)=(void *)FW(0xc63c646d, E72_FW_ALLOCATE);
-	void (*release)(void *)=(void *)FW(0xc63c69bf, E72_FW_RELEASE);
 	unsigned char *mem=allocate(320);if(!mem){return 1;}
 	static const unsigned char kc[8]={0x2b,0xd6,0x45,0x9f,0x82,0xc5,0xb3,0x00};
 	memcpy(mem,kc,8);

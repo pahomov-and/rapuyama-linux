@@ -12,4 +12,10 @@ static inline unsigned int isi_thumb_redirect(void *code,uint32_t target){
 	memcpy((void *)(branch+4),&load,4);memcpy((void *)(branch+8),&target,4);
 	return branch+12-entry;
 }
+/* e72-linux: the same redirect through a generated veneer (e5rt-sim.c, see fw_entry.h) that runs
+ * target on the private hook stack and returns with r1-r3/r12 cleared: for hooks that read the
+ * clock, do I/O, call glibc or print. At most 4 arguments (they stay in r0-r3; a stack argument
+ * would be left behind on the firmware stack). ISI_HOOK_R1: target returns 64 bits in r0:r1. */
+#define ISI_HOOK_R1 1u
+unsigned int isi_hook_redirect(void *code,uintptr_t target,unsigned int flags);
 #endif

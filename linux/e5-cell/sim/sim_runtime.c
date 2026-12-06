@@ -21,6 +21,7 @@
 #include "sim_runtime.h"
 #include "thumb_mmio.h"
 #include "thumb_redirect.h"
+#include "fw_entry.h"
 
 static int device=-1;
 static uint32_t handlers[6],enabled,sim_owner,sim_transaction,completion_event,fsm_event;
@@ -104,9 +105,9 @@ static void timer_service(void){
 	for(unsigned int i=0;i<32;i++){
 		struct sim_timer *timer=&timers[i];
 		if(timer->deadline && timer->deadline<=now){
-			void (*callback)(void)=(void *)(uintptr_t)timer->callback;
+			uint32_t callback=timer->callback;
 			sim_event(4,timer->callback,0);
-			timer->deadline=timer->period ? now+timer->period : 0;timer_fires++;callback();now=now_us();counter(now);
+			timer->deadline=timer->period ? now+timer->period : 0;timer_fires++;fw_enter0(callback);now=now_us();counter(now);
 		}
 	}
 }
@@ -275,18 +276,20 @@ static uint32_t sim_irq_bind(uint32_t number,uint32_t handler,uint32_t priority)
 	if(!handler){irq_disable(number);handlers[index]=0;return 0;}
 	return irq_register(number,handler);
 }
-static void patch(uint32_t address,uintptr_t target){isi_thumb_redirect((void *)address,target);}
+/* e72-linux: every SIM HAL hook reads the clock, talks to the bridge or prints on errors: through a
+   veneer onto the private hook stack (no glibc frame under the firmware sp, r1-r3/r12 cleared) */
+static void patch(uint32_t address,uintptr_t target,unsigned int flags){isi_hook_redirect((void *)address,target,flags);}
 void isi_sim_patches(void){
 	const unsigned char irq_entry[]={0xf8,0xb5,0x04,0x46,0x0d,0x46,FW(0xd4,0xdc),0x4f};	/* E5: same code, own literal offset */
 	if(memcmp((void *)FW(0xc63ebf44, E72_HOST_IRQ_BIND),irq_entry,sizeof(irq_entry))){fatal("unsupported host IRQ wrapper");}
 	if(memcmp((void *)(uintptr_t)*(uint32_t *)FW(0xc63ec5e0, E72_ADC_MAP_LITERAL),adc_channels,sizeof(adc_channels))){fatal("unsupported ADC channel map");}
-	patch(FW(0xc63ec534, E72_ADC_READ),(uintptr_t)adc_read);
-	patch(FW(0xc63ec6b0, E72_PMIC_READ),(uintptr_t)pmic_read);patch(FW(0xc63ec64a, E72_PMIC_WRITE),(uintptr_t)pmic_write);
-	patch(FW(0xc63ebf44, E72_HOST_IRQ_BIND),(uintptr_t)sim_irq_bind);
-	patch(FW(0xc63d83e8, E72_IRQ_REGISTER),(uintptr_t)irq_register);patch(FW(0xc63d8442, E72_IRQ_ENABLE),(uintptr_t)irq_enable);patch(FW(0xc63d8460, E72_IRQ_DISABLE),(uintptr_t)irq_disable);	/* E5: enable writes INTC +0xc, disable +0x10 */
-	patch(FW(0xc63d7ace, E72_DELAY),(uintptr_t)delay);
-	patch(FW(0xc63d6ec0, E72_SIM_TIMER_CREATE),(uintptr_t)sim_timer_create);patch(FW(0xc63d6fba, E72_SIM_TIMER_CANCEL),(uintptr_t)sim_timer_cancel);patch(FW(0xc63d7084, E72_SIM_TIMER_REMAINING),(uintptr_t)sim_timer_remaining);
-	if(!embedded_mode){patch(FW(0xc638bfa0, E72_SIM_OWNER_DONE),(uintptr_t)owner_complete);patch(FW(0xc638c270, E72_SIM_TXN_DONE),(uintptr_t)transaction_complete);}
+	patch(FW(0xc63ec534, E72_ADC_READ),(uintptr_t)adc_read,0);
+	patch(FW(0xc63ec6b0, E72_PMIC_READ),(uintptr_t)pmic_read,0);patch(FW(0xc63ec64a, E72_PMIC_WRITE),(uintptr_t)pmic_write,0);
+	patch(FW(0xc63ebf44, E72_HOST_IRQ_BIND),(uintptr_t)sim_irq_bind,0);
+	patch(FW(0xc63d83e8, E72_IRQ_REGISTER),(uintptr_t)irq_register,0);patch(FW(0xc63d8442, E72_IRQ_ENABLE),(uintptr_t)irq_enable,0);patch(FW(0xc63d8460, E72_IRQ_DISABLE),(uintptr_t)irq_disable,0);	/* E5: enable writes INTC +0xc, disable +0x10 */
+	patch(FW(0xc63d7ace, E72_DELAY),(uintptr_t)delay,0);
+	patch(FW(0xc63d6ec0, E72_SIM_TIMER_CREATE),(uintptr_t)sim_timer_create,ISI_HOOK_R1);patch(FW(0xc63d6fba, E72_SIM_TIMER_CANCEL),(uintptr_t)sim_timer_cancel,0);patch(FW(0xc63d7084, E72_SIM_TIMER_REMAINING),(uintptr_t)sim_timer_remaining,0);	/* create: r0:r1 */
+	if(!embedded_mode){patch(FW(0xc638bfa0, E72_SIM_OWNER_DONE),(uintptr_t)owner_complete,0);patch(FW(0xc638c270, E72_SIM_TXN_DONE),(uintptr_t)transaction_complete,0);}
 }
 
 /* E5RT_SIM_TRACE=1: card traffic summary, no data bytes (IMSI, RAND/AUTN stay out of logs):
@@ -417,7 +420,7 @@ static void gazoo_service(void){
 		trace_event(0x100|id);sim_event(5,0x100|id,pending);
 		uint32_t handler=word(FW(0xc683d280, E72_PMIC_IRQ_TABLE)+8+id*4);
 		if(!firmware_code(handler)){fatal("Gazoo SIM handler");}
-		((void (*)(void))(uintptr_t)handler)();
+		fw_enter0(handler);
 	}
 }
 
@@ -461,7 +464,7 @@ void isi_sim_service(void){
 	for(unsigned int i=0;i<6;i++){
 		if((pending&enabled&(1U<<i)) && handlers[i]){
 			sim_event(5,i,pending);
-			((void (*)(void))(uintptr_t)handlers[i])();
+			fw_enter0(handlers[i]);
 			if(enabled&(1U<<i)){irq_control(0xb1+i,1);}
 		}
 	}
@@ -471,19 +474,19 @@ int isi_sim_backend_selftest(void){
 	for(unsigned i=0;i<19;i++){peer.adc[i]=i*51;}
 	for(unsigned i=0;i<sizeof(adc_channels);i++){
 		uint32_t expected=adc_channels[i]==255 ? 0 : adc_channels[i]*51;
-		if(((uint32_t (*)(uint32_t))FW(0xc63ec535, (E72_ADC_READ|1u)))(i)!=expected){fatal("Linux ADC channel mapping");}
+		if(fw_enter1(FW(0xc63ec535, (E72_ADC_READ|1u)),i)!=expected){fatal("Linux ADC channel mapping");}
 	}
 	peer.pmic[0][0x17]=0x30;
 	if(pmic_write(1,0x17,15,0x20)!=1 || peer.pmic[0][0x17]!=0x30){fatal("Linux watchdog ownership");}
-	uint32_t (*bind_irq)(uint32_t,uint32_t,uint32_t)=(void *)FW(0xc63ebf45, (E72_HOST_IRQ_BIND|1u));
+	const uint32_t bind_irq=FW(0xc63ebf45, (E72_HOST_IRQ_BIND|1u));
 	const uint32_t numbers[]={0xb6,0xb4,0xb5},callbacks[]={0xc60f03d9,0xc60f0127,0xc60f048d};
 	for(unsigned i=0;i<3;i++){
 		unsigned index=numbers[i]-0xb1;uint32_t saved=handlers[index],was_enabled=enabled&(1U<<index);
-		if(bind_irq(numbers[i],callbacks[i],2) || handlers[index]!=callbacks[i]){fatal("SIM host IRQ bind");}
+		if(fw_enter3(bind_irq,numbers[i],callbacks[i],2) || handlers[index]!=callbacks[i]){fatal("SIM host IRQ bind");}
 
-		if(bind_irq(numbers[i],callbacks[i],2)){fatal("SIM host IRQ rebind");}
+		if(fw_enter3(bind_irq,numbers[i],callbacks[i],2)){fatal("SIM host IRQ rebind");}
 		irq_enable(numbers[i]);
-		if(bind_irq(numbers[i],0,2) || handlers[index] || (enabled&(1U<<index))){fatal("SIM host IRQ unbind");}
+		if(fw_enter3(bind_irq,numbers[i],0,2) || handlers[index] || (enabled&(1U<<index))){fatal("SIM host IRQ unbind");}
 		handlers[index]=saved;irq_control(numbers[i],!!was_enabled);
 	}
 	puts("SIM host IRQ selftest: original wrapper bind/rebind/unbind passed for three captured callbacks");
@@ -491,7 +494,7 @@ int isi_sim_backend_selftest(void){
 	/* E5: upstream replays an E6-captured DSP SIM packet here (E6 buffer 0x90c755f0, descriptor 0x001b55f0);
 	 * no E5 capture yet, so only the wake MMIO check below */
 	uint32_t before=access_count;
-	((void (*)(uint32_t))FW(0xc638cf17, E72_SIM_WAKE))(embedded_context);
+	fw_enter1(FW(0xc638cf17, E72_SIM_WAKE),embedded_context);
 	if(access_count!=before+2 || last_pc!=FW(0xc638cf36, E72_SIM_WAKE_SITE) || last_access.offset!=4 || !last_access.write){fatal("embedded SIM wake MMIO coverage");}
 	if(!(peer.regs[1]&1) || peer.tx_count){fprintf(stderr,"SIM backend selftest: missing clock request\n");return 1;}
 	puts("SIM backend selftest: exact original SIM wake MMIO read/write passed with upper callbacks intact (no DSP packet replay on the E5)");return 0;
@@ -523,7 +526,7 @@ static void wait_transaction(uint32_t context,int reset){
 		if(gazoo_poll){trace_event(pending);}
 		for(unsigned int i=0;i<6;i++){
 			if((pending&enabled&(1U<<i)) && handlers[i]){
-				void (*handler)(void)=(void *)(uintptr_t)handlers[i];handler();
+				fw_enter0(handlers[i]);
 				if(enabled&(1U<<i)){irq_control(0xb1+i,1);}
 			}
 		}
@@ -538,10 +541,10 @@ static int exchange(uint32_t context,uint32_t tx,uint32_t rx,const unsigned char
 	completion_event=0;fsm_event=0;
 	*(uint32_t *)(context+0x40)=length;*(uint32_t *)(context+0x44)=expected;*(uint32_t *)(context+0x4c)=expected==1 ? 1 : 2;
 	for(unsigned int i=0;i<6;i++){irq_register(0xb1+i,word(initial_handlers[i]));}
-	void (*wake)(uint32_t)=(void *)FW(0xc638cf17, E72_SIM_WAKE),(*start)(uint32_t)=(void *)FW(0xc638cd1f, E72_SIM_START);
+	const uint32_t wake=FW(0xc638cf17, E72_SIM_WAKE),start=FW(0xc638cd1f, E72_SIM_START);
 
 	if(device>=0){pmic_write(2,1,15,0x1000);gazoo_poll=1;}traced=0;trace_event(0x200);
-	alarm(5);wake(context);delay(15000);start(context);wait_transaction(context,0);alarm(0);gazoo_poll=0;
+	alarm(5);fw_enter1(wake,context);delay(15000);fw_enter1(start,context);wait_transaction(context,0);alarm(0);gazoo_poll=0;
 	uint32_t count=word(rx);
 	if(word(context+0x30) || count<1 || count>259){
 		hardware_snapshot("incomplete");isi_sim_report();
@@ -613,7 +616,7 @@ int isi_sim_run(int reset,int cycle){
 	uint32_t tx=word(context+4),rx=word(context+8);
 #if FW_E72	/* fw 091.004 allocates the tx buffer per transaction and frees it afterwards (c6390d22: free,
 	   ctx+4 = 0), so an idle snapshot has none: allocate it like the SIM server does (zalloc c63d911a) */
-	if(!tx){tx=((uint32_t (*)(uint32_t))(E72_SIM_TX_ZALLOC|1u))(0x126);*(uint32_t *)(context+4)=tx;}
+	if(!tx){tx=fw_enter1(E72_SIM_TX_ZALLOC|1u,0x126);*(uint32_t *)(context+4)=tx;}
 #endif
 	if(!private_ram(tx,0x126) || !private_ram(rx,0x126)){fatal("SIM buffers");}
 	uint32_t owner=word(context),transaction;
@@ -626,17 +629,16 @@ int isi_sim_run(int reset,int cycle){
 	*(uint32_t *)(context+0x40)=sizeof(command);*(uint32_t *)(context+0x44)=259;*(uint32_t *)(context+0x4c)=2;
 	const uint32_t initial_handlers[]={FW(0xc638d254, (E72_SIM_POOL+20u)),FW(0xc638d250, (E72_SIM_POOL+16u)),FW(0xc638d240, E72_SIM_POOL),FW(0xc638d244, (E72_SIM_POOL+4u)),FW(0xc638d24c, (E72_SIM_POOL+12u)),FW(0xc638d248, (E72_SIM_POOL+8u))};
 	for(unsigned int i=0;i<6;i++){irq_register(0xb1+i,word(initial_handlers[i]));}
-	void (*wake)(uint32_t)=(void *)FW(0xc638cf17, E72_SIM_WAKE),(*start)(uint32_t)=(void *)FW(0xc638cd1f, E72_SIM_START);
+	const uint32_t wake=FW(0xc638cf17, E72_SIM_WAKE),start=FW(0xc638cd1f, E72_SIM_START);
 	alarm(device>=0 ? 5 : 15);
 	if(cycle){
 		uint32_t baseline=pmic_read(1,0x1e,15),selection=(baseline&6)>>1;
 		if(selection!=1 && selection!=2){fatal("unexpected SIM voltage baseline");}
 		uint32_t setter_address=word(context+0xb8);
 		if(!firmware_code(setter_address)){fatal("invalid SIM voltage setter");}
-		void (*voltage)(uint32_t,uint32_t)=(void *)(uintptr_t)setter_address;
-		voltage(context,2);
+		fw_enter2(setter_address,context,2);
 		if(pmic_read(1,0x1e,15)&6){fatal("SIM voltage off verification");}
-		delay(20000);voltage(context,selection==1 ? 1 : 0);
+		delay(20000);fw_enter2(setter_address,context,selection==1 ? 1 : 0);
 		if((pmic_read(1,0x1e,15)&6)!=(baseline&6)){fatal("SIM voltage restore verification");}
 		delay(20000);fprintf(stderr,"SIM voltage selection restored: %04x\n",baseline&6);
 	}
@@ -644,8 +646,8 @@ int isi_sim_run(int reset,int cycle){
 	if(reset){
 		const unsigned char atr[]={0x3b,0x05,'H','E','L','L','O'};
 		if(device==-2){memcpy(peer.rx,atr,sizeof(atr));peer.rx_length=sizeof(atr);}
-		void (*cold_reset)(uint32_t)=(void *)FW(0xc638d06b, E72_SIM_COLD_RESET);cold_reset(context);
-	}else{wake(context);delay(15000);start(context);}
+		fw_enter1(FW(0xc638d06b, E72_SIM_COLD_RESET),context);
+	}else{fw_enter1(wake,context);delay(15000);fw_enter1(start,context);}
 	hardware_snapshot("started");
 	wait_transaction(context,reset);
 	alarm(0);

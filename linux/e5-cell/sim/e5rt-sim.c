@@ -41,7 +41,10 @@
 #include "kasumi_runtime.h"
 #include "meas_tap.h"
 #include "thumb_redirect.h"
+#include "fw_entry.h"
 #include <ctype.h>
+#include <elf.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -96,11 +99,160 @@ static int stack_guard_broken(unsigned t)
 
 static void region(uint32_t address, size_t length)
 {
-	if (mmap((void *)(uintptr_t)address, length, PROT_READ | PROT_WRITE,
-		 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) {
-		fprintf(stderr, "map %08x+%zx: %s\n", address, length, strerror(errno));
+	void *p = mmap((void *)(uintptr_t)address, length, PROT_READ | PROT_WRITE,
+		       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	if (p != (void *)(uintptr_t)address) {	/* e72-linux: a kernel without the flag takes it as a hint */
+		fprintf(stderr, "map %08x+%zx: %s\n", address, length, p == MAP_FAILED ? strerror(errno) : "placed elsewhere");
 		exit(1);
 	}
+}
+
+/* ---- e72-linux: the firmware <-> C boundary, the same in every run (fw_entry.h) ---- */
+#define FW_STR_(x) #x
+#define FW_STR(x) FW_STR_(x)
+#define FW_NEST 8	/* C -> firmware -> C hook -> firmware ...: levels with a save slot */
+/* [0] firmware calls active, [1] the C lr while the slot is looked up; level d (1..FW_NEST) at
+ * [16 * d]: r4-r11, sp, lr of the C caller. A static area instead of pushes: a nested call can
+ * come from C code that runs on a small firmware task stack. */
+__attribute__((used)) uint32_t fw_entry_ctl[16 * (FW_NEST + 1)] __attribute__((aligned(8)));
+__attribute__((used, noreturn)) void fw_entry_overflow(void)
+{
+	static const char text[] = "firmware entry: more than " FW_STR(FW_NEST) " nested calls\n";
+	write(2, text, sizeof(text) - 1);
+	_exit(125);
+}
+/* r0-r3 = a0-a3, [sp] = fn, more, n. The firmware must not see where the C caller's stack is
+ * (phone ~cf000000, qemu ~407ff000; the scheduler stores the idle sp at c68366a4) nor what its
+ * registers held: outermost call on FW_ENTRY_STACK, every call with r4-r12 = 0, NZCV clear and
+ * lr = fw_entry_return. */
+__asm__(".text\n.balign 4\n.arm\n.global fw_entry\n.type fw_entry,%function\nfw_entry:\n"
+	"ldr r12, =fw_entry_ctl\n"
+	"str lr, [r12, #4]\n"		/* park the C lr: the second scratch register */
+	"ldr lr, [r12]\n"
+	"cmp lr, #" FW_STR(FW_NEST) "\n"
+	"bhs fw_entry_overflow\n"
+	"add lr, lr, #1\n"
+	"str lr, [r12]\n"
+	"add r12, r12, lr, lsl #6\n"	/* this level's slot */
+	"stmia r12, {r4-r11}\n"
+	"str sp, [r12, #32]\n"
+	"ldr r4, =fw_entry_ctl\n"
+	"ldr r4, [r4, #4]\n"
+	"str r4, [r12, #36]\n"
+	"ldmia sp, {r4-r6}\n"		/* fn, more, n from the caller's stack */
+	"cmp lr, #1\n"
+	"ldreq sp, =" FW_STR(FW_ENTRY_TOP) "\n"	/* outermost: the fixed entry stack; nested: stay */
+	"sub sp, sp, r6, lsl #2\n"	/* more[0..n-1] as stack arguments, sp 8-byte aligned */
+	"bic sp, sp, #7\n"
+	"mov r7, #0\n"
+	"1: cmp r7, r6\n"
+	"ldrlo r8, [r5, r7, lsl #2]\n"
+	"strlo r8, [sp, r7, lsl #2]\n"
+	"addlo r7, r7, #1\n"
+	"blo 1b\n"
+	"mov lr, r4\n"
+	"mov r4, #0\nmov r5, #0\nmov r6, #0\nmov r7, #0\nmov r8, #0\nmov r9, #0\nmov r10, #0\nmov r11, #0\nmov r12, #0\n"
+	"msr cpsr_f, #0\n"
+	"blx lr\n"			/* fn returns (bx lr / pop {pc}) in ARM state to: */
+	"fw_entry_return:\n"
+	"ldr r12, =fw_entry_ctl\n"
+	"ldr r3, [r12]\n"
+	"sub r2, r3, #1\n"
+	"str r2, [r12]\n"
+	"add r12, r12, r3, lsl #6\n"
+	"ldr sp, [r12, #32]\n"
+	"ldr lr, [r12, #36]\n"
+	"ldmia r12, {r4-r11}\n"
+	"bx lr\n.ltorg\n");
+
+/* firmware -> C hooks: one copy of hook_tpl per hook in HOOK_PAGE, entered in ARM state from the
+ * redirect's "bx pc; ldr pc" with the firmware's r0-r3 and lr. Nothing goes on the firmware stack:
+ * lr is parked in hook_ctl, the outermost hook switches to HOOK_STACK and keeps the firmware lr and
+ * sp there; a hook the firmware calls inside another hook's firmware call is already on it.
+ * hook_ctl: [0] hooks active, [1] firmware sp of the outermost (shown by failure()), [2] parked lr */
+__attribute__((used)) uint32_t hook_ctl[4];
+extern const uint32_t hook_tpl[], hook_tpl_r1[], hook_tpl_fn[], hook_tpl_end[];
+__asm__(".text\n.balign 4\n.arm\n.global hook_tpl, hook_tpl_r1, hook_tpl_fn, hook_tpl_end\nhook_tpl:\n"
+	"ldr r12, 3f\n"
+	"str lr, [r12, #8]\n"
+	"ldr lr, [r12]\n"
+	"add lr, lr, #1\n"
+	"str lr, [r12]\n"
+	"cmp lr, #1\n"
+	"mov lr, sp\n"
+	"streq lr, [r12, #4]\n"
+	"ldreq sp, 2f\n"		/* outermost: the hook stack; nested: stay, 8-byte aligned */
+	"bicne sp, sp, #7\n"
+	"ldr r12, [r12, #8]\n"
+	"push {r12, lr}\n"		/* firmware lr, the sp to go back to */
+	"ldr r12, 1f\n"
+	"blx r12\n"			/* the C hook with r0-r3 as the firmware passed them */
+	"pop {r12, lr}\n"
+	"mov sp, lr\n"
+	"mov lr, r12\n"
+	"ldr r12, 3f\n"
+	"ldr r2, [r12]\n"
+	"sub r2, r2, #1\n"
+	"str r2, [r12]\n"
+	"hook_tpl_r1: mov r1, #0\n"	/* nop for ISI_HOOK_R1 */
+	"mov r2, #0\nmov r3, #0\nmov r12, #0\n"
+	"msr cpsr_f, #0\n"
+	"bx lr\n"
+	"hook_tpl_fn: 1: .word 0\n"	/* the C hook, per copy */
+	"2: .word " FW_STR(HOOK_TOP) "\n"
+	"3: .word hook_ctl\n"
+	"hook_tpl_end:\n");
+static unsigned hook_n, hook_page_mapped;
+unsigned int isi_hook_redirect(void *code, uintptr_t target, unsigned int flags)
+{
+	uint32_t size = (uintptr_t)hook_tpl_end - (uintptr_t)hook_tpl;
+	if (!hook_page_mapped || hook_n >= 0x1000 / HOOK_SLOT || size > HOOK_SLOT) {
+		fprintf(stderr, "hook veneer for %p: %s\n", code, hook_page_mapped ? "page full" : "no page yet");
+		exit(1);
+	}
+	uint32_t *v = (uint32_t *)(uintptr_t)(HOOK_PAGE + hook_n++ * HOOK_SLOT);
+	memcpy(v, hook_tpl, size);
+	v[((uintptr_t)hook_tpl_fn - (uintptr_t)hook_tpl) / 4] = target;
+	if (flags & ISI_HOOK_R1)
+		v[((uintptr_t)hook_tpl_r1 - (uintptr_t)hook_tpl) / 4] = 0xe1a00000;	/* mov r0, r0 */
+	__builtin___clear_cache((char *)v, (char *)v + size);
+	return isi_thumb_redirect(code, (uintptr_t)v);
+}
+void fw_entry_init(void)
+{
+	region(FW_ENTRY_STACK, FW_ENTRY_TOP - FW_ENTRY_STACK);
+	region(HOOK_STACK, HOOK_TOP - HOOK_STACK);
+	if (mmap((void *)(uintptr_t)HOOK_PAGE, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
+		 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void *)(uintptr_t)HOOK_PAGE) {
+		fprintf(stderr, "map %08x (hook veneers): %s\n", HOOK_PAGE, strerror(errno));
+		exit(1);
+	}
+	hook_page_mapped = 1;
+}
+void fw_entry_seal(void)
+{
+	if (mprotect((void *)(uintptr_t)HOOK_PAGE, 0x1000, PROT_READ | PROT_EXEC)) {
+		perror("mprotect hook veneers");
+		exit(1);
+	}
+}
+void e72_pin_stack_guard(uint32_t value)
+{
+	extern uintptr_t __stack_chk_guard;
+	uintptr_t page = (uintptr_t)&__stack_chk_guard & ~(uintptr_t)4095;
+	const Elf32_Phdr *ph = (const Elf32_Phdr *)getauxval(AT_PHDR);
+	int relro = 0;
+	for (unsigned long i = 0, n = getauxval(AT_PHNUM); ph && i < n; i++)	/* as _dl_protect_relro: whole pages */
+		if (ph[i].p_type == PT_GNU_RELRO && page >= (ph[i].p_vaddr & ~4095u) &&
+		    page < ((ph[i].p_vaddr + ph[i].p_memsz) & ~4095u))
+			relro = 1;
+	if (relro && mprotect((void *)page, 4096, PROT_READ | PROT_WRITE)) {
+		perror("stack guard");
+		exit(1);
+	}
+	__stack_chk_guard = value;
+	if (relro)
+		mprotect((void *)page, 4096, PROT_READ);
 }
 
 static void image(const char *dir, const char *name, uint32_t address, size_t size)
@@ -216,6 +368,9 @@ static unsigned dch_d8, dch_e8, dch_e8_tb, dch_ul61;	/* armed: d8 slot reports, 
 static struct { uint32_t ms; uint8_t to, from, n, head[64]; } msgs[2048];
 static unsigned msgs_l1;	/* L1 transport-block messages captured at 64 bytes (first 400) */
 static unsigned msgs_head, msgs_tail, msgs_printed, msgs_dropped;
+/* e72-linux: both called straight from the hook, not through fw_enter: the hook is an observer
+ * that runs on the firmware task stack (its frame there already depends on E5RT_MSG_TRACE, which
+ * must be the same in record and replay), and fw_enter's stack arguments would deepen that frame */
 static uint32_t (*send_task_original)(uint32_t, uint32_t);
 static uint32_t (*const current_task)(void) = (void *)(uintptr_t)FW(0xc63bdbc9u, E72_FW_CURRENT_TASK);
 static uint64_t monotonic_ms(void);
@@ -267,9 +422,14 @@ static void msg_trace_install(void)
 		fprintf(stderr, "message trace: unexpected send-to-task entry, not installed\n");
 		return;
 	}
-	unsigned char *t = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	if (t == MAP_FAILED) {
-		perror("message trace");
+	/* e72-linux: a fixed page, not mmap(NULL): send_task_hook tail-calls the trampoline, so the
+	   firmware body starts with its address in r3 (the phone and qemu place mmap(NULL) apart) */
+	unsigned char *t = mmap((void *)(uintptr_t)MSG_TRACE_PAGE, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+				MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	if (t != (void *)(uintptr_t)MSG_TRACE_PAGE) {
+		fprintf(stderr, "message trace: page %08x: %s\n", MSG_TRACE_PAGE, t == MAP_FAILED ? strerror(errno) : "placed elsewhere");
+		if (t != MAP_FAILED)
+			munmap(t, 4096);
 		return;
 	}
 	memcpy(t, entry, 8);
@@ -604,7 +764,7 @@ static void hs_install(void)
 		hs_dir = getenv("E5RT_HS_DIR");
 	mkdir(hs_dir, 0700);
 	signal(SIGCHLD, SIG_IGN);
-	struct sigaction st = {.sa_handler = hs_term};
+	struct sigaction st = {.sa_handler = hs_term, .sa_flags = SA_ONSTACK};	/* e72-linux: as in main */
 	sigaction(SIGTERM, &st, NULL);
 	fprintf(stderr, "hs trace installed (cache services, tx 06 payloads, snapshots in %s)\n", hs_dir);
 }
@@ -790,10 +950,19 @@ static void failure(int sig, siginfo_t *info, void *context)
 		text[n++] = '\n';
 		write(2, text, n);
 	}
-	uint32_t sp = uc->uc_mcontext.arm_sp;
-	if (sp >= DATA && sp + 64 <= DATA + DATA_SIZE && !(sp & 3)) {	/* return addresses for the diagnosis */
+	uint32_t sp = uc->uc_mcontext.arm_sp, end = 0;
+	if (hook_ctl[0] && sp - HOOK_STACK < HOOK_TOP - HOOK_STACK) {	/* e72-linux: in a hook: show the firmware stack it came from */
+		n = snprintf(text, sizeof(text), "in a hook (sp %08x), firmware sp %08x\n", sp, hook_ctl[1]);
+		write(2, text, n);
+		sp = hook_ctl[1];
+	}
+	if (sp >= DATA && sp < DATA + DATA_SIZE)
+		end = DATA + DATA_SIZE;
+	else if (sp >= FW_ENTRY_STACK && sp < FW_ENTRY_TOP)	/* e72-linux: firmware entered from C */
+		end = FW_ENTRY_TOP;
+	if (end && !(sp & 3)) {	/* return addresses for the diagnosis */
 		n = snprintf(text, sizeof(text), "stack:");
-		for (unsigned i = 0; i < 16; i++)
+		for (unsigned i = 0; i < 16 && sp + 4 * i < end; i++)
 			n += snprintf(text + n, sizeof(text) - n, " %08x", ((uint32_t *)(uintptr_t)sp)[i]);
 		text[n++] = '\n';
 		write(2, text, n);
@@ -801,12 +970,13 @@ static void failure(int sig, siginfo_t *info, void *context)
 	_exit(122);
 }
 
-static void *(*allocate)(unsigned) = (void *)(uintptr_t)FW_ALLOCATE;
-static void (*send)(void *) = (void *)(uintptr_t)FW_SEND;
-static unsigned char *(*receive)(void) = (void *)(uintptr_t)FW_RECEIVE;
-static void (*release)(void *) = (void *)(uintptr_t)FW_RELEASE;
-static void (*schedule)(void) = (void *)(uintptr_t)FW_SCHEDULE;
-static void (*mdi_rx_irq)(void) = (void *)(uintptr_t)FW_MDI_RX_IRQ;
+/* e72-linux: through fw_enter (fixed entry stack, cleared registers), not as C function pointers */
+static void *allocate(unsigned size) { return (void *)(uintptr_t)fw_enter1(FW_ALLOCATE, size); }
+static void send(void *p) { fw_enter1(FW_SEND, (uintptr_t)p); }
+static unsigned char *receive(void) { return (unsigned char *)(uintptr_t)fw_enter0(FW_RECEIVE); }
+static void release(void *p) { fw_enter1(FW_RELEASE, (uintptr_t)p); }
+static void schedule(void) { fw_enter0(FW_SCHEDULE); }
+static void mdi_rx_irq(void) { fw_enter0(FW_MDI_RX_IRQ); }
 
 /* upstream dsp_selftest: 100 synthetic DSP->AP messages through the rx ring */
 static int dsp_selftest(void)
@@ -976,8 +1146,7 @@ static void sbif_service(void)
 		sbif_reported = sbif_writes;
 	}
 	sbif_validate_queue();
-	uint32_t (*api)(uint32_t, uintptr_t) = (void *)(uintptr_t)SBIF_API;
-	if (api(13, (uintptr_t)sbif_write))
+	if (fw_enter2(SBIF_API, 13, (uintptr_t)sbif_write))
 		sbif_invalid("register/drain failed");
 }
 static void sbif_attach(void)
@@ -1216,20 +1385,17 @@ static void fw_summary(void)
 static void fw_soak_report(void)
 {
 	if (getenv("E5RT_SECURE_TEST")) {	/* the late-session crash path: "PA_DEVLOCK" read c636b106 */
-		uint32_t (*devlock)(uint32_t, uint32_t) = (uint32_t (*)(uint32_t, uint32_t))(uintptr_t)FW(0xc636b107u, E72_SOAK_DEVLOCK);
-		uint32_t r = devlock(0xc6b0002cu, 0xc6b00044u);
+		uint32_t r = fw_enter2(FW(0xc636b107u, E72_SOAK_DEVLOCK), 0xc6b0002cu, 0xc6b00044u);
 		printf("secure selftest: PA_DEVLOCK read returned %08x\n", r);
 		isi_identity_report();
 	}
 	if (getenv("E5RT_DSP_GET_TEST")) {	/* the firmware's own invalidate path: c6564082(ptr, len) */
-		void (*invalidate)(uint32_t, uint32_t) = (void (*)(uint32_t, uint32_t))(uintptr_t)FW(0xc6564083u, E72_SOAK_INVALIDATE);
-		invalidate(DSP_BUF + 0x5bd00, 0x40);
+		fw_enter2(FW(0xc6564083u, E72_SOAK_INVALIDATE), DSP_BUF + 0x5bd00, 0x40);
 		printf("dsp get selftest: calls %u, last %08x..%08x\n", dsp_get_calls, dsp_get_last[0], dsp_get_last[1]);
 	}
 	/* end-to-end check: the firmware's own id-0xa5 print wrapper (vsnprintf + output hook) */
-	void (*print_a5)(const char *, ...) = (void (*)(const char *, ...))(uintptr_t)FW(0xc6563b85u, E72_SOAK_PRINT_A5);
 	static const char fmt[] = "fw trace selftest %d %s";
-	print_a5(fmt, 42, "ok");
+	fw_enter3(FW(0xc6563b85u, E72_SOAK_PRINT_A5), (uintptr_t)fmt, 42, (uintptr_t)"ok");	/* variadic: same registers */
 	fw_flush();
 	fw_summary();
 }
@@ -1451,7 +1617,6 @@ static int mdi_forward(void)
 static int mdi_pump(void)
 {
 	volatile uint32_t *dsp = (void *)(uintptr_t)MDI_DSP;
-	void (*consumed)(void) = (void *)(uintptr_t)FW_MDI_TX_IRQ, (*event)(void) = (void *)(uintptr_t)FW_MDI_EVENT_IRQ;
 	struct rapuyama_mdi_status st;
 	uint32_t d[4];
 	ssize_t n;
@@ -1462,13 +1627,13 @@ static int mdi_pump(void)
 	*dsp = (*dsp & 0xffff) | (st.dsp & 0xffff0000);
 	if (st.tx_interrupts != seen_tx) {
 		seen_tx = st.tx_interrupts;
-		consumed();
+		fw_enter0(FW_MDI_TX_IRQ);	/* AP descriptors consumed */
 		schedule();
 	}
 	if (st.event_interrupts != seen_event) {
 		seen_event = st.event_interrupts;
 		printf("mdi event %u\n", seen_event);
-		event();
+		fw_enter0(FW_MDI_EVENT_IRQ);
 		schedule();
 	}
 	while ((n = read(mdi, d, sizeof(d))) == sizeof(d)) {
@@ -1856,7 +2021,9 @@ int main(int argc, char **argv)
 	sigaction(SIGBUS, &sa, NULL);
 	sigaction(SIGALRM, &sa, NULL);
 	pool_dump = getenv("E5RT_POOL_DUMP");
-	struct sigaction st = {.sa_handler = pool_dump ? terminate : hs_term};
+	/* e72-linux: on the altstack too: SIGTERM can come while firmware runs on a task stack in DATA
+	   (task 0x2f has 0x68 bytes), its frame would be written under the firmware sp */
+	struct sigaction st = {.sa_handler = pool_dump ? terminate : hs_term, .sa_flags = SA_ONSTACK};
 	sigaction(SIGTERM, &st, NULL);	/* else: leave the serve loop and print the summary */
 	alarm(15);
 
@@ -1882,6 +2049,7 @@ int main(int argc, char **argv)
 	region(0xc6e00000, 0x100000);
 	region(0xc6f00000, 0x100000);	/* modem FIFO window */
 	region(DSP_BUF, 0x100000);	/* DSP buffer window (cb500000..cb5fffff) */
+	fw_entry_init();	/* e72-linux: firmware entry stack, hook veneers + stack, before any patch or call */
 	/* its snapshot contents (probe e5l2pt): the firmware reads the DSP's allocation tags
 	 * from these buffers, e.g. for tags still waiting to be returned */
 	if (!(argc >= 4 && !strcmp(argv[2], "--mdi")) && !sim_mode && !os_test && !sim_backend_test && !identity_test && !kasumi_test)
@@ -1954,6 +2122,7 @@ int main(int argc, char **argv)
 		perror("mprotect");
 		return 1;
 	}
+	fw_entry_seal();	/* all hook veneers are written */
 	if (isi_sim_active()) {
 		__builtin___clear_cache((char *)0xc60f0000u, (char *)0xc60f1000u);
 		if (mprotect((void *)0xc60f0000u, 0x1000, PROT_READ | PROT_EXEC)) {
@@ -1997,7 +2166,7 @@ int main(int argc, char **argv)
 		if (hs_trace) {	/* each cache wrapper once through its trap: counts + arguments */
 			static const uint32_t site[5] = {FW(0xc63ec10c, E72_HOST_SVC_58), FW(0xc63ec13e, E72_HOST_SVC_5C), FW(0xc63ec17c, E72_HOST_SVC_60), FW(0xc63ec1ba, E72_HOST_SVC_64), FW(0xc63ec1f8, E72_HOST_SVC_68)};
 			for (unsigned i = 0; i < 5; i++)
-				((void (*)(uint32_t, uint32_t, uint32_t))(uintptr_t)(site[i] | 1))(0xc6800000u + i, 0x100u + i, 7);
+				fw_enter3(site[i] | 1, 0xc6800000u + i, 0x100u + i, 7);
 			hs_service(0);
 			for (unsigned i = 0; i < 5; i++)
 				if (hs_count[i] != 1) {
@@ -2005,7 +2174,8 @@ int main(int argc, char **argv)
 					return 1;
 				}
 			printf("hs trace selftest: 5 cache wrappers trapped, arguments above\n");
-			uint32_t r[8];	/* registers + flags across a trapped call, from assembly */
+			uint32_t r[8];	/* registers + flags across a trapped call, from assembly (not fw_enter:
+					   it clears the very registers this checks; the trap stub runs no firmware code) */
 			__asm__ volatile(
 				"push {r4-r11}\n"
 				"mov r7, %0\n"
