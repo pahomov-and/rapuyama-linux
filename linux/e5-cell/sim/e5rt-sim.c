@@ -1155,6 +1155,43 @@ void dsp_get_veneer(void);
 static unsigned forwarded;
 static uint32_t seen_tx, seen_event;
 
+/* hal_mdi_send_deallocated_blocks packs three tags per 19020007 message; each tag is the big-endian
+ * word before a DSP buffer whose pointer sits in the pending list (MDI state + 0x23c, 128 entries).
+ * In copy mode that header word can be stale in the private window when the DSP allocated the
+ * buffer after the runtime's copy (E72 on GSM: the DSP is busy from the handoff on). Find the
+ * message's buffers by the tags that are set, re-read their headers from the real window and
+ * fill the empty ones. 1 = all three tags set now (e72-linux patches/cell). */
+#define MDI_STATE_VA FW(0xc683a440u, E72_MDI_STATE)
+static int dealloc_tags_refresh(uint32_t *d)
+{
+	static const int field[3] = {0, 1, 3};
+	const volatile uint32_t *list = (const volatile uint32_t *)(uintptr_t)(MDI_STATE_VA + 0x23c);
+	int found = -1;
+	for (int i = 0; i < 128 && found < 0; i++) {
+		int hit = 1;
+		for (int k = 0; k < 3; k++) {
+			uint32_t p = list[(i + k) & 127];
+			if (p < DSP_BUF + 4 || p >= DSP_BUF + 0x80000u) { hit = 0; break; }
+			uint32_t tag = __builtin_bswap32(*(const volatile uint32_t *)(uintptr_t)(p - 4));
+			if (d[field[k]] && tag != d[field[k]]) { hit = 0; break; }
+		}
+		if (hit) found = i;
+	}
+	if (found < 0) {
+		fprintf(stderr, "mdi dealloc tags: buffers not found in the pending list\n");
+		return 0;
+	}
+	for (int k = 0; k < 3; k++) {
+		uint32_t p = list[(found + k) & 127];
+		if (!d[field[k]]) {
+			dsp_get_c(p - 4, p - 1);
+			d[field[k]] = __builtin_bswap32(*(const volatile uint32_t *)(uintptr_t)(p - 4));
+		}
+		fprintf(stderr, "mdi dealloc tag %d: buffer %08x tag %08x\n", k, p, d[field[k]]);
+	}
+	return d[0] && d[1] && d[3];
+}
+
 /* firmware -> DSP: publish what the firmware wrote to its private AP ring */
 static int mdi_forward(void)
 {
@@ -1166,7 +1203,7 @@ static int mdi_forward(void)
 			fprintf(stderr, "mdi publish into the PA_SWD stack blocked: %08x %08x %08x %08x\n", d[0], d[1], d[2], d[3]);
 			return 1;
 		}
-		if (d[2] == 0x19020007 && (!d[0] || !d[1] || !d[3])) {
+		if (d[2] == 0x19020007 && (!d[0] || !d[1] || !d[3]) && !dealloc_tags_refresh(d)) {
 			fprintf(stderr, "mdi dealloc with an empty tag blocked: %08x %08x %08x %08x\n", d[0], d[1], d[2], d[3]);
 			return 1;
 		}
