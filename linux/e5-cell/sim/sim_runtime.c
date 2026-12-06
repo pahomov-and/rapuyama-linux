@@ -126,8 +126,9 @@ static uint32_t sim_timer_remaining(uint32_t handle){
 	uint64_t now=now_us(RR_S_CLK_HAL_REMAINING),end=timers[handle].deadline;
 	return end>now ? end-now : 0;
 }
+static uint64_t sim_now;	/* e72-linux: the time of the last timer_service (no extra clock read) */
 static void timer_service(void){
-	uint64_t now=now_us(RR_S_CLK_HAL_SERVICE);counter(now);
+	uint64_t now=now_us(RR_S_CLK_HAL_SERVICE);counter(now);sim_now=now;
 	for(unsigned int i=0;i<32;i++){
 		struct sim_timer *timer=&timers[i];
 		if(timer->deadline && timer->deadline<=now){
@@ -456,6 +457,32 @@ static void gazoo_service(void){
 	}
 }
 
+/* e72-linux: the firmware's SIM driver has no timeout for a reply that stops: when the RX FIFO overflowed
+   before its first read (the runtime got no cpu for 12 ms at the start of a 74-byte STATUS reply, the FIFO
+   wrapped twice, rec/007 398.84 s; rec/003 154.0 s), it sees a few bytes, waits for the rest that will never
+   come, and the SIM link is dead until reboot (no APDU again; GMM attach and anything else needing the card
+   hangs). Bytes left in the FIFO with the pointers unchanged for SIM_STALL_US while the firmware keeps
+   polling (SIM_STALL_READS reads here: it is still in the transaction) = that state; idle, 2 stale bytes may
+   sit there for the 25 s between STATUS commands with a read or two (rule checked on rec/001-007: fires at
+   156.0 s in rec/003 and 400.9 s in rec/007, nowhere else). Reported once
+   on stderr and, live only, by creating E5RT_SIM_STALL_FILE (e72-mobile-boot.sh: $RUN/sim-stalled;
+   e72-gprsd and the desktop show it). Idle between commands the FIFO is empty. */
+#define SIM_STALL_US	2000000u
+#define SIM_STALL_READS	100u
+static void sim_stall_check(uint32_t value,uint32_t pending){
+	static uint32_t last=~0u,reads;static uint64_t since;static int reported;
+	if(!pending || reported){last=~0u;return;}
+	if(value!=last){last=value;since=sim_now;reads=0;return;}
+	if(++reads<SIM_STALL_READS || sim_now-since<SIM_STALL_US){return;}
+	reported=1;
+	fprintf(stderr,"SIM: receive stalled: %u byte(s) in the RX FIFO, pointers %04x unchanged for %u s; the firmware's SIM link is lost until reboot (RX FIFO overflow at the start of a card reply?)\n",
+		pending,value,SIM_STALL_US/1000000);
+	const char *flag=getenv("E5RT_SIM_STALL_FILE");
+	if(flag && *flag && !e72rr_replaying()){
+		FILE *f=fopen(flag,"w");
+		if(f){fprintf(f,"%u %04x\n",pending,value);fclose(f);}
+	}
+}
 static int rx_batch_ready(uint32_t context){
 	uint32_t batch=word(context+0x50),depth=word(context+0x74);
 	if(!(enabled&(1U<<3)) || !batch || depth!=32 || batch>=depth){return 0;}
@@ -463,6 +490,7 @@ static int rx_batch_ready(uint32_t context){
 	if(reg_io(RR_S_REG_RX_BATCH,0,&request)){fatal("RX FIFO read");}
 	uint32_t producer=request.value&255,consumer=(request.value>>8)&255;
 	if(producer>=depth || consumer>=depth){return 0;}
+	sim_stall_check(request.value,(producer-consumer)&(depth-1));
 	return ((producer-consumer)&(depth-1))>=batch;
 }
 void isi_sim_attach(void){
