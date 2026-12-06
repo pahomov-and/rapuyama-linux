@@ -475,20 +475,23 @@ static void Calibrate(RRunBlob& aDev){
 
 #ifdef RB_AUTOSTART
 // Boot policy at power-on (e72-linux). The startup list item [e1000072].rsc makes Symbian's starter run
-// this exe at every boot. The first run since power-on is that start: it creates a marker on the RAM drive
-// D: (empty after every reboot) and runs within the first 2 minutes. Then:
+// this exe at every boot. Who started the process tells the two apart: from the menu it is the
+// application architecture server (AppArc, SID 10003a3f); any other creator counts as the start at boot.
+// Then:
 //   E:\linux\autoboot-once  deleted, Linux boots without a question. For unattended test loops: a Linux
 //                           that fails to come up resets the phone into Symbian, which then stays there.
 //   E:\linux\autoboot       "Boot Linux?" Linux / Symbian; Linux after 10 s without an answer.
 //   neither                 nothing: Symbian stays.
 // Either file may hold the seconds after power-on to wait first (default 40: Symbian brings the modem
-// up before the handoff). Any later run (from the menu) boots as before. Decisions go to
-// E:\linux\autoboot.log.
-_LIT(KRunMarker, "D:\\linuxe72.run");
+// up before the handoff). A run from the menu boots at once, as before, and puts the startup item in
+// the starter's folder if the installer did not (from the app's own copy). Every run is logged to
+// E:\linux\autoboot.log (creator, tick, startup item there or not).
 _LIT(KAutoOnce, "E:\\linux\\autoboot-once");
 _LIT(KAutoBoot, "E:\\linux\\autoboot");
 _LIT(KAutoLog, "E:\\linux\\autoboot.log");
-const TUint32 KAutoWindowMs=120000;
+_LIT(KStartupItem, "C:\\private\\101f875a\\import\\[e1000072].rsc");
+_LIT(KStartupItemOwn, "C:\\private\\e1000072\\autostart.rsc");
+const TUint32 KSidAppArc=0x10003a3f;
 
 static void AutoLog(TRefByValue<const TDesC8> aFmt, ...){
 	VA_LIST l;
@@ -547,16 +550,37 @@ static TInt AskTimeout(const TDesC& aLine1, const TDesC& aLine2, const TDesC& aB
 	return (s.Int()==KErrNone) ? button : -1;
 }
 
+// the startup item from the app's own copy into the starter's folder (AllFiles), if it is missing
+static TInt StartupItemCopy(){
+	RFile f;
+	TInt r=f.Open(gFs, KStartupItemOwn, EFileRead);
+	if(r!=KErrNone){return r;}
+	TBuf8<512> b;
+	r=f.Read(b);
+	f.Close();
+	if(r!=KErrNone){return r;}
+	gFs.MkDirAll(KStartupItem);
+	r=f.Replace(gFs, KStartupItem, EFileWrite);
+	if(r!=KErrNone){return r;}
+	r=f.Write(b);
+	if(r==KErrNone){r=f.Flush();}
+	f.Close();
+	return r;
+}
+
 // ETrue: go on and boot Linux; EFalse: stay in Symbian
 static TBool AutoStart(){
 	TUint32 tick=User::NTickCount();
-	RFile m;
-	TInt mr=m.Create(gFs, KRunMarker, EFileWrite);
-	if(mr==KErrNone){m.Close();}
-	if(mr==KErrAlreadyExists || tick>KAutoWindowMs){return ETrue;}   // a later run: from the menu
+	TUint32 creator=User::CreatorSecureId().iId;
+	TBool item=Exists(KStartupItem), own=Exists(KStartupItemOwn);
+	AutoLog(_L8("tick=%u creator=%08x startup item %d own copy %d\n"), tick, creator, item, own);
+	if(creator==KSidAppArc){   // from the menu
+		if(!item && own){AutoLog(_L8("  startup item copied: %d\n"), StartupItemCopy());}
+		return ETrue;
+	}
 	TBool once=Exists(KAutoOnce), every=Exists(KAutoBoot);
 	if(!once && !every){
-		AutoLog(_L8("tick=%u: at boot, no autoboot file: Symbian\n"), tick);
+		AutoLog(_L8("  at boot, no autoboot file: Symbian\n"));
 		return EFalse;
 	}
 	TInt secs=ReadSecs(once ? KAutoOnce() : KAutoBoot(), 40);
@@ -564,12 +588,11 @@ static TBool AutoStart(){
 	TInt left=secs*1000-(TInt)User::NTickCount();
 	if(left>0){User::After(TTimeIntervalMicroSeconds32(left*1000));}
 	if(once){
-		AutoLog(_L8("tick=%u: at boot, autoboot-once (%d s): Linux\n"), User::NTickCount(), secs);
+		AutoLog(_L8("  at boot, autoboot-once (%d s): Linux at tick %u\n"), secs, User::NTickCount());
 		return ETrue;
 	}
 	TInt b=AskTimeout(_L("Boot Linux?"), _L("Linux starts in 10 s"), _L("Linux"), _L("Symbian"), 10);
-	AutoLog(_L8("tick=%u: at boot, autoboot (%d s), answer %d: %s\n"), User::NTickCount(), secs, b,
-		b==1 ? "Symbian" : "Linux");
+	AutoLog(_L8("  at boot, autoboot (%d s), answer %d: %s\n"), secs, b, b==1 ? "Symbian" : "Linux");
 	return b!=1;
 }
 #endif

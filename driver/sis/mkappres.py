@@ -4,7 +4,9 @@
 # path there (patched ptdump template, 6-char name, no icon) is unchanged.
 # usage: python mkappres.py <ensymble dir> <approot> <name> <uid> <caption> [icon.svg] [--autostart]
 #   --autostart: also the startup list item [<uid>].rsc in private\101f875a\import (Symbian's starter
-#   runs the exe at every boot), as ensymble's py2sis --autostart makes it
+#   runs the exe at every boot), as ensymble's py2sis --autostart makes it, and the same file in the
+#   app's own private folder (autostart.rsc): the app copies it to the starter's folder when the
+#   installer did not put it there. The exe path in it is c: (install the app to the phone memory)
 import os, sys
 sys.path.insert(0, os.path.join(sys.argv[1], "ensymble", "utils"))
 import rscfile, miffile
@@ -52,10 +54,13 @@ if icon:
 	write("resource/apps/%s_aif.mif" % base, mw.tostring())
 if autostart:
 	# STRUCT STARTUP_ITEM_INFO (startupitem.rh): version, executable_name, recovery policy (none),
-	# then the fields py2sis writes as zero. "!:" = the drive the package is installed to
+	# then the fields py2sis writes as zero. An explicit c:, not "!": the installer does not rewrite
+	# paths inside a resource file
 	rw = rscfile.RSCWriter(uid2=0, offset="    ")
 	rw.addresource(rscfile.Resource(["BYTE", "LTEXT", "WORD", "LONG", "BYTE", "BYTE"],
-		0, u"!:\\sys\\bin\\%s.exe" % base, 0, 0, 0, 0))
-	write("private/101f875a/import/[%08x].rsc" % uid, rw.tostring())
+		0, u"c:\\sys\\bin\\%s.exe" % base, 0, 0, 0, 0))
+	rsc = rw.tostring()
+	write("private/101f875a/import/[%08x].rsc" % uid, rsc)
+	write("private/%08x/autostart.rsc" % uid, rsc)
 print("resources: %s caption '%s' icon %s%s" % (base, caption.encode("utf-8"), icon or "none",
 	autostart and ", autostart" or ""))
