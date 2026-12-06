@@ -373,6 +373,11 @@ static unsigned probe_n;
 static struct { uint32_t ms, id, r[4], lr; } probe_ring[4096];
 static volatile unsigned probe_head, probe_tail, probe_dropped;
 static unsigned probe_printed;
+/* the stub keeps the firmware stack untouched (task 0x2f has 0x68 bytes; a C frame there broke a
+ * stack: pc 8009d3e8 from a stale frame, phone 2026-12-04, as upstream's xg36): registers go to a
+ * static area, probe_c runs on a private stack. The firmware runs single-threaded here. */
+static uint32_t probe_save[8];
+static uint32_t probe_stack_mem[2048] __attribute__((aligned(8)));
 __attribute__((used)) uint32_t probe_c(uint32_t id, const uint32_t *regs)
 {
 	if (id < probe_n) {
@@ -445,22 +450,27 @@ static void probes_install(const char *path)
 		unsigned id = probe_n;
 		uint8_t *slot = page + id * PROBE_SLOT;
 		uint32_t stub = (uint32_t)(uintptr_t)slot;
-		/* ARM stub */
+		/* ARM stub: firmware registers to probe_save (r0-r3, sp, lr), private stack, probe_c,
+		   restore, continue in the trampoline (address left in probe_save[6]) */
 		uint32_t *a = (uint32_t *)slot;
-		a[0] = 0xe92d500f;	/* push {r0-r3, r12, lr} */
-		a[1] = 0xe59f001c;	/* ldr r0, [pc, #28] = id */
-		a[2] = 0xe1a0100d;	/* mov r1, sp */
-		a[3] = 0xe59fc018;	/* ldr r12, [pc, #24] = probe_c */
-		a[4] = 0xe12fff3c;	/* blx r12 */
-		a[5] = 0xe1a0c000;	/* mov r12, r0 */
-		a[6] = 0xe8bd000f;	/* pop {r0-r3} */
-		a[7] = 0xe28dd004;	/* add sp, sp, #4 */
-		a[8] = 0xe49de004;	/* pop {lr} */
-		a[9] = 0xe12fff1c;	/* bx r12 */
-		a[10] = id;
-		a[11] = (uint32_t)(uintptr_t)probe_c;
+		a[0] = 0xe59fc028;	/* ldr r12, [pc, #40] = probe_save */
+		a[1] = 0xe88c600f;	/* stmia r12, {r0-r3, sp, lr} */
+		a[2] = 0xe59fd024;	/* ldr sp, [pc, #36] = private stack top */
+		a[3] = 0xe59f0024;	/* ldr r0, [pc, #36] = id */
+		a[4] = 0xe1a0100c;	/* mov r1, r12 */
+		a[5] = 0xe59f2020;	/* ldr r2, [pc, #32] = probe_c */
+		a[6] = 0xe12fff32;	/* blx r2 */
+		a[7] = 0xe59fc00c;	/* ldr r12, [pc, #12] = probe_save */
+		a[8] = 0xe58c0018;	/* str r0, [r12, #24] */
+		a[9] = 0xe89c600f;	/* ldmia r12, {r0-r3, sp, lr} */
+		a[10] = 0xe59cc018;	/* ldr r12, [r12, #24] */
+		a[11] = 0xe12fff1c;	/* bx r12 */
+		a[12] = (uint32_t)(uintptr_t)probe_save;
+		a[13] = (uint32_t)(uintptr_t)(probe_stack_mem + 2048);
+		a[14] = id;
+		a[15] = (uint32_t)(uintptr_t)probe_c;
 		/* Thumb trampoline: the moved instructions, then back to va + n */
-		uint8_t *t = slot + 48;
+		uint8_t *t = slot + 64;
 		memcpy(t, (void *)(uintptr_t)va, n);
 		uint32_t lit = (uint32_t)(uintptr_t)t + n + 16;	/* literals after the jump back */
 		lit = (lit + 3) & ~3u;
