@@ -152,7 +152,7 @@ ip link set phonet0 up
 # own session (CPU autogroup) + nice -10, like the E5 (DSP answers within its 1 s budget at boot)
 cp "$CELL/e72rt" "$RUN/e72rt" && chmod 700 "$RUN/e72rt"	# run from tmpfs: vfat exec bits depend on the mount options
 setsid nice -n -10 env -i PATH="$PATH" $QUIET $DBG_ENV E5RT_IMEI_FILE="$RUN/imei" \
-	E5RT_SIM_DEVICE=/dev/rapuyama-sim E5RT_OS_CLOCK=1 \
+	E5RT_SIM_DEVICE=/dev/rapuyama-sim E5RT_OS_CLOCK=1 E5RT_SIM_STALL_FILE="$RUN/sim-stalled" \
 	${MEAS:+E5RT_MEAS_TAP="$MEAS"} ${MEAS_FILTER:+E5RT_MEAS_FILTER="$MEAS_FILTER"} \
 	"$RUN/e72rt" "$IMG" --mdi /dev/rapuyama-mdi --backend /dev/rapuyama-isi --seconds 0 \
 	>> "$RUN/e72rt.log" 2>&1 &
