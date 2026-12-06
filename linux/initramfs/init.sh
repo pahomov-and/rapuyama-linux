@@ -403,6 +403,20 @@ gui() {
 	return 1
 }
 
+# E72: the e72shell desktop (e72-linux, LVGL on the framebuffer, no DRM), started at boot unless
+# e72.nogui is on the cmdline. It exits with 0 when asked to (menu: Exit to console, SIGTERM): then the
+# screen shell; anything else (a crash) restarts it. Its log: /tmp/e72shell.log (the one before: .1).
+e72_gui() {
+	local rc t
+	[ -f /tmp/e72shell.log ] && mv /tmp/e72shell.log /tmp/e72shell.log.1
+	t=$(cut -d. -f1 /proc/uptime)
+	( cd /root && HOME=/root SHELL=/bin/sh exec /usr/bin/e72shell ) < /dev/null > /tmp/e72shell.log 2>&1
+	rc=$?
+	t=$(($(cut -d. -f1 /proc/uptime) - t))
+	log "e72shell exited with $rc after $t s"
+	[ "$rc" -ne 0 ]
+}
+
 if grep -q e6.usbsh /proc/cmdline; then
 	usb_shell &
 	[ "$dev" = e5 ] && [ -x /bin/e5-dhcp ] && usb_net &
@@ -411,7 +425,13 @@ if grep -q e6.usbsh /proc/cmdline; then
 	# e6.nogui on the cmdline = straight to the screen shell
 	{
 		grep -q e6.fbtest /proc/cmdline && fb_test
-		if ! grep -q e6.nogui /proc/cmdline; then
+		if [ -x /usr/bin/e72shell ]; then
+			if ! grep -q e72.nogui /proc/cmdline; then
+				while e72_gui; do
+					sleep 1
+				done
+			fi
+		elif ! grep -q e6.nogui /proc/cmdline; then
 			while gui; do
 				sleep 1
 			done
