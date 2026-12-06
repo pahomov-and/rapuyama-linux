@@ -902,19 +902,30 @@ static int tx_dump;
 static unsigned tx_dumped, tx_ptrs;
 /* E5RT_DUMP_RES=<hex> (e72-linux): TX/RX dumps only for that DSP resource (e.g. fd = GPRS), with a
  * larger line budget; -1 = all */
-static int dump_res = -2;
+static int dump_res = -2;	/* -1 = all, else 0: use dump_res_set */
+static unsigned char dump_res_set[256];
 static int dump_res_get(void)
 {
 	if (dump_res == -2) {
-		const char *e = getenv("E5RT_DUMP_RES");
-		dump_res = e ? (int)strtol(e, NULL, 16) : -1;
+		const char *e = getenv("E5RT_DUMP_RES");	/* hex list: fd,f0 */
+		dump_res = -1;
+		while (e && *e) {
+			char *end;
+			long r = strtol(e, &end, 16);
+			if (end == e)
+				break;
+			dump_res_set[r & 255] = 1;
+			dump_res = 0;
+			e = *end == ',' ? end + 1 : end;
+		}
 	}
 	return dump_res;
 }
+static int dump_res_ok(unsigned r) { return dump_res_get() < 0 || dump_res_set[r & 255]; }
 static void tx_scan(const uint8_t *b, uint32_t size)
 {
 	uint32_t ms = (uint32_t)monotonic_ms();
-	if (size > 10 && b[7] != 0x3b && (dump_res_get() < 0 || b[3] == dump_res_get()) &&
+	if (size > 10 && b[7] != 0x3b && dump_res_ok(b[3]) &&
 	    tx_dumped < (dump_res_get() < 0 ? 1500u : 20000u)) {
 		tx_dumped++;
 		printf("txfull %u %u:", ms, size);
@@ -1326,7 +1337,7 @@ static int mdi_pump(void)
 			uint32_t off = d[3] - 0x140000u, len = (uint32_t)__builtin_bswap16(d[1] & 0xffff) + 10;
 			if (rx_dump && rx_dumped < (dump_res_get() < 0 ? 4000u : 20000u) && ((d[2] >> 24) & 0x1e) == 0x16 &&
 			    off < 0x80000u && len <= 0x80000u - off && len > 8 &&
-			    (dump_res_get() < 0 || ((const uint8_t *)(uintptr_t)(DSP_BUF + off))[7] == dump_res_get())) {
+			    dump_res_ok(((const uint8_t *)(uintptr_t)(DSP_BUF + off))[7])) {
 				const uint8_t *pl = (const uint8_t *)(uintptr_t)(DSP_BUF + off);
 				rx_dumped++;
 				printf("rxfull %u %u:", (uint32_t)monotonic_ms(), len);
