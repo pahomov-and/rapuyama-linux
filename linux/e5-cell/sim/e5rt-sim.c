@@ -514,7 +514,7 @@ static void msg_trace_flush(void)
 		typeof(msgs[0]) *r = &msgs[msgs_tail++ % 2048];
 		if (r->head[3] == 0xed && r->head[9] == 0xd8 && r->head[0] == 0x12)
 			dl_tb_line(r->head, r->ms);
-		if (msgs_printed++ >= 6000)
+		if (msgs_printed++ >= 40000)	/* e72-linux: long GPRS sessions (was 6000) */
 			continue;
 		printf("msg %u %02x<%02x:", r->ms, r->to, r->from);
 		for (unsigned i = 0; i < r->n; i++)
