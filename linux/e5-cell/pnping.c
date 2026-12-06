@@ -3,7 +3,8 @@
  * ISI version requests (COMMON_MESSAGE 0xf0 / ISI_VERSION_GET_REQ 0x12) to
  * <dev>:<resource> over a Phonet datagram socket, printing the replies.
  *   pnping [dev:res ...]        default 00:15 (the firmware's MTC)
- *   pnping --send <res> <hex> [seconds]   one ISI message (tid 0x42 + hex) to dev 00:<res>,
+ *   pnping --send <[dev:]res> <hex> [seconds]   one ISI message (tid 0x42 + hex) to <dev>:<res> (dev
+ *        default 00; another dev gets a Phonet route via phonet0, e.g. 7c:f3 = the DSP),
  *        every reply within the window printed as "res <res>: <bytes>" (upstream phonet-test format)
  * needs e5rt running with --backend /dev/rapuyama-isi */
 #include <errno.h>
@@ -63,6 +64,55 @@ static int phonet_address(const char *ifname, uint8_t address)
 	return 0;
 }
 
+/* Phonet route <dev> -> ifname (RTM_NEWROUTE, AF_PHONET, RTA_DST = device, RTA_OIF) */
+static int phonet_route(const char *ifname, uint8_t dev)
+{
+	struct {
+		struct nlmsghdr nh;
+		struct rtmsg rt;
+		char attrs[32];
+	} req;
+	memset(&req, 0, sizeof(req));
+	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+	if (fd < 0)
+		return -1;
+	req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(req.rt));
+	req.nh.nlmsg_type = RTM_NEWROUTE;
+	req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_ACK;
+	req.rt.rtm_family = AF_PHONET;
+	req.rt.rtm_table = RT_TABLE_MAIN;
+	req.rt.rtm_protocol = RTPROT_STATIC;
+	req.rt.rtm_scope = RT_SCOPE_UNIVERSE;
+	req.rt.rtm_type = RTN_UNICAST;
+	req.rt.rtm_dst_len = 6;
+	struct rtattr *rta = (void *)((char *)&req + NLMSG_ALIGN(req.nh.nlmsg_len));
+	rta->rta_type = RTA_DST;
+	rta->rta_len = RTA_LENGTH(1);
+	*(uint8_t *)RTA_DATA(rta) = dev;
+	req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + RTA_ALIGN(rta->rta_len);
+	rta = (void *)((char *)&req + req.nh.nlmsg_len);
+	rta->rta_type = RTA_OIF;
+	rta->rta_len = RTA_LENGTH(4);
+	*(uint32_t *)RTA_DATA(rta) = if_nametoindex(ifname);
+	req.nh.nlmsg_len += RTA_ALIGN(rta->rta_len);
+	if (send(fd, &req, req.nh.nlmsg_len, 0) < 0) {
+		close(fd);
+		return -1;
+	}
+	char buf[512];
+	ssize_t n = recv(fd, buf, sizeof(buf), 0);
+	close(fd);
+	struct nlmsghdr *nh = (void *)buf;
+	if (n < (ssize_t)sizeof(*nh) || nh->nlmsg_type != NLMSG_ERROR)
+		return -1;
+	int err = ((struct nlmsgerr *)NLMSG_DATA(nh))->error;
+	if (err && err != -EEXIST) {
+		errno = -err;
+		return -1;
+	}
+	return 0;
+}
+
 static int interface_up(const char *ifname)
 {
 	struct ifreq ifr;
@@ -99,11 +149,11 @@ int main(int argc, char **argv)
 	struct timeval tv = {.tv_sec = 3};
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	if (argc >= 4 && argc <= 5 && !strcmp(argv[1], "--send")) {
-		unsigned res, len = 1, seconds = argc == 5 ? (unsigned)atoi(argv[4]) : 3;
+		unsigned dev = 0, res, len = 1, seconds = argc == 5 ? (unsigned)atoi(argv[4]) : 3;
 		unsigned char msg[256] = {0x42};
 		const char *h = argv[3];
-		if (sscanf(argv[2], "%x", &res) != 1 || strlen(h) % 2 || strlen(h) / 2 > sizeof(msg) - 1 || !seconds) {
-			fprintf(stderr, "usage: pnping --send <res> <hex> [seconds]\n");
+		if ((sscanf(argv[2], "%x:%x", &dev, &res) != 2 && (dev = 0, sscanf(argv[2], "%x", &res) != 1)) || strlen(h) % 2 || strlen(h) / 2 > sizeof(msg) - 1 || !seconds) {
+			fprintf(stderr, "usage: pnping --send <[dev:]res> <hex> [seconds]\n");
 			return 2;
 		}
 		for (; *h; h += 2) {
@@ -112,7 +162,9 @@ int main(int argc, char **argv)
 				return 2;
 			msg[len++] = b;
 		}
-		struct sockaddr_pn to = {.spn_family = AF_PHONET, .spn_dev = 0, .spn_resource = res};
+		if (dev && phonet_route("phonet0", dev))
+			perror("phonet route");
+		struct sockaddr_pn to = {.spn_family = AF_PHONET, .spn_dev = dev, .spn_resource = res};
 		if (sendto(fd, msg, len, 0, (struct sockaddr *)&to, sizeof(to)) != (ssize_t)len) {
 			perror("sendto");
 			return 1;
@@ -133,6 +185,8 @@ int main(int argc, char **argv)
 			ssize_t n = recvfrom(fd, reply, sizeof(reply), 0, (struct sockaddr *)&from, &fl);
 			if (n < 0)
 				break;
+			if (dev)
+				printf("dev %02x obj %02x ", from.spn_dev, from.spn_obj);
 			printf("res %02x:", from.spn_resource);
 			for (ssize_t j = 0; j < n; j++)
 				printf(" %02x", reply[j]);
