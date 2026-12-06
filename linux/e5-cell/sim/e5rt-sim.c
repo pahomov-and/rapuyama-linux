@@ -1599,6 +1599,17 @@ static int serve(unsigned seconds)
 			       lat61[0], lat61[1], lat61[2], lat61[3], lat61[4], lat61[5], lat61_max,
 			       wake_rx[0], wake_rx[1], wake_rx[2], wake_rx[3], wake_rx[4], wake_rx[5], wake_rx_max, rx_gap_long, rx_gap_max);
 			printf("pool2 gets %u, errors %u; last outside %08x..%08x\n", pool2_gets, pool2_errors, outside_last[0], outside_last[1]);
+			{	/* e72-linux: task queues that are not empty (head/tail/count) + active timers */
+				volatile unsigned char *q0 = (void *)(uintptr_t)(HOST_QUEUE - 0x2fu * 0x20u);
+				printf("queues:");
+				for (unsigned i = 0; i < 0x30; i++) {
+					volatile unsigned char *qq = q0 + i * 0x20u;
+					if (qq[16] != qq[17] || qq[28])
+						printf(" %02x:%u/%u/%u", i, qq[16], qq[17], qq[28]);
+				}
+				printf("\n");
+				isi_os_timer_dump();
+			}
 			lat61_max = wake_rx_max = rx_gap_max = 0;
 		}
 	}

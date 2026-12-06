@@ -196,6 +196,15 @@ void isi_os_timer_attach(void){
 	printf("os timers attached: copied=%u linux energy=%u watchdogs=%u\n",copied,energy,watchdogs);
 }
 
+/* e72-linux: active timers for the periodic diagnostics (serve loop, not a firmware stack) */
+void isi_os_timer_dump(void){
+	printf("timers:");
+	for(unsigned i=0;i<POOL;i++){if(timers[i].active){printf(" %u:%08x/%llu",i,timers[i].callback,(unsigned long long)(timers[i].deadline>now ? timers[i].deadline-now : 0));}}
+	printf("\nos ids:");
+	for(unsigned i=0;i<IDS;i++){const unsigned char *e=os_entry(i);if(e[18]==2){printf(" %u@%02x",i,e[16]);}}
+	printf("\n");
+}
+
 unsigned int isi_os_timer_service(void){
 	if(!live_clock){return 0;}
 	for(unsigned i=0;i<IDS;i++){
