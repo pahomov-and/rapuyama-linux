@@ -1286,6 +1286,24 @@ static int mdi_pump(void)
 		}
 		if (!quiet)
 			printf("mdi rx %08x %08x %08x %08x\n", d[0], d[1], d[2], d[3]);
+		/* E5RT_RX_DUMP=1 (e72-linux): payload of DSP -> AP messages (type 16/17, already copied
+		 * into the window by the driver), first 64 bytes, at most 4000 lines */
+		{
+			static int rx_dump = -1;
+			static unsigned rx_dumped;
+			if (rx_dump < 0)
+				rx_dump = getenv("E5RT_RX_DUMP") != NULL;
+			uint32_t off = d[3] - 0x140000u, len = (uint32_t)__builtin_bswap16(d[1] & 0xffff) + 10;
+			if (rx_dump && rx_dumped < 4000 && ((d[2] >> 24) & 0x1e) == 0x16 && off < 0x80000u &&
+			    len <= 0x80000u - off) {
+				const uint8_t *pl = (const uint8_t *)(uintptr_t)(DSP_BUF + off);
+				rx_dumped++;
+				printf("rxfull %u %u:", (uint32_t)monotonic_ms(), len);
+				for (uint32_t i = 0; i < len && i < 64; i++)
+					printf(" %02x", pl[i]);
+				printf("\n");
+			}
+		}
 #if MEAS_TAP	/* copy before the firmware sees the frame; payload = the driver's copy in our DSP window */
 		{
 			uint32_t off = d[3] - 0x140000u;
