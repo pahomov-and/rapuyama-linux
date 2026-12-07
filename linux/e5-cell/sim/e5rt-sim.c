@@ -1317,6 +1317,23 @@ struct rapuyama_mdi_put { uint32_t offset, size; uint64_t buffer; };
  * wrote them to the real window: the DSP sent empty blocks, so on DCH no RRC completion or RLC
  * status reached the network (xg29 snapshots). Written through the kernel (RAPUYAMA_MDI_DSP_PUT)
  * before the message goes out. E5RT_NO_UL_PUT=1 turns it off. */
+/* e72-linux: write-back emulation for the private DSP window copy. The firmware's clean+invalidate
+ * (c6658dcc) on a window range means "my writes go to the DSP, then I read what the DSP has"; the
+ * copy mode only did the read, so whatever the firmware wrote there for the DSP was lost and the
+ * real bytes replaced it. Switching the audio path on, the firmware writes 0x71a bytes of
+ * parameters at dsp 0x140280 and cleans them: the DSP got none (all 0xff), and the first downlink
+ * TBF added to an uplink one after that made the DSP fault (report e4 00 12, rec/047..057).
+ * win_shadow holds the window as last synchronised with the real one (the snapshot at setup, the
+ * driver's rx copies, our gets and puts); words the firmware changed since are pushed
+ * (RAPUYAMA_MDI_DSP_PUT) before the range is read back. E5RT_NO_DSP_CLEAN=1 turns it off. */
+static uint8_t *win_shadow;
+static unsigned clean_calls, clean_puts, clean_errors;
+static uint64_t clean_bytes;
+static void win_shadow_sync(uint32_t offset, uint32_t size)
+{
+	if (win_shadow && offset < 0x80000u && size <= 0x80000u - offset)
+		memcpy(win_shadow + offset, (const void *)(uintptr_t)(DSP_BUF + offset), size);
+}
 #define UL_TB_SIZE 0xa84u
 static int ul_put = 1;
 static unsigned ul_puts, ul_put_errors;
@@ -1348,6 +1365,7 @@ static void ul_tb_put(int fd, const uint8_t *payload, uint32_t size)
 		}
 		return;
 	}
+	win_shadow_sync(offset, n);
 	if (inv_log_on && ul_puts < 3000) {
 		printf("ultb %u dsp %06x bits %u msg:", (uint32_t)monotonic_ms(), dsp, bits);
 		for (uint32_t i = 10; i < 30; i++)
@@ -1641,6 +1659,54 @@ __attribute__((used)) void dsp_get_c(uint32_t start, uint32_t end)
 		dsp_get_ul_skips++;
 		return;
 	}
+	/* E5RT_GET_LOG=1: what the private copy held before the real window replaces it (does the
+	 * firmware write something for the DSP there and clean it?), at most 200 calls */
+	static int get_log = -1;
+	static unsigned get_logged;
+	if (get_log < 0)
+		get_log = getenv("E5RT_GET_LOG") != NULL;
+	if (get_log && get_logged < 200) {
+		const uint8_t *p = (const uint8_t *)(uintptr_t)start;
+		uint32_t len = end - start + 1, nonff = 0, nonzero = 0;
+		for (uint32_t i = 0; i < len; i++) {
+			nonff += p[i] != 0xff;
+			nonzero += p[i] != 0;
+		}
+		get_logged++;
+		printf("getlog %u %06x+%x before: non-ff %u non-zero %u:", (uint32_t)monotonic_ms(),
+		       start - DSP_BUF + 0x140000u, len, nonff, nonzero);
+		for (uint32_t i = 0; i < len && i < 48; i++)
+			printf(" %02x", p[i]);
+		printf("\n");
+	}
+	if (win_shadow && dsp_get_site == RR_S_DSP_GET) {	/* the clean half (the firmware's call, not the tag refresh) */
+		const uint32_t *now = (const uint32_t *)(uintptr_t)(start & ~3u);
+		const uint32_t *old = (const uint32_t *)(void *)(win_shadow + ((start & ~3u) - DSP_BUF));
+		uint32_t words = ((end & ~3u) - (start & ~3u)) / 4 + 1, pushed = 0;
+		clean_calls++;
+		for (uint32_t w = 0; w < words;) {
+			if (now[w] == old[w]) {
+				w++;
+				continue;
+			}
+			uint32_t first = w;
+			while (w < words && now[w] != old[w] && w - first < 1024)
+				w++;
+			uint32_t a = (start & ~3u) + 4 * first;
+			struct rapuyama_mdi_put put = {.offset = a - DSP_BUF, .size = 4 * (w - first), .buffer = a};
+			if (e72rr_ioctl(RR_S_DSP_PUT, mdi, RAPUYAMA_MDI_DSP_PUT, &put)) {
+				if (clean_errors++ < 3)
+					fprintf(stderr, "dsp clean put %06x+%x: %s\n", a - DSP_BUF + 0x140000u, put.size, strerror(errno));
+				continue;
+			}
+			clean_puts++;
+			clean_bytes += put.size;
+			pushed += put.size;
+		}
+		if (pushed && clean_puts < 50)
+			printf("dsp clean %u: %06x+%x, %u bytes to the DSP\n", (uint32_t)monotonic_ms(),
+			       start - DSP_BUF + 0x140000u, end - start + 1, pushed);
+	}
 	for (uint32_t a = start; a <= end;) {
 		uint32_t n = end - a + 1 > 8192 ? 8192 : end - a + 1;
 		struct rapuyama_mdi_get get = {.offset = a - DSP_BUF, .size = n, .buffer = a};
@@ -1652,7 +1718,15 @@ __attribute__((used)) void dsp_get_c(uint32_t start, uint32_t end)
 		}
 		dsp_gets++;
 		dsp_get_bytes += n;
+		win_shadow_sync(a - DSP_BUF, n);
 		a += n;
+	}
+	if (get_log && get_logged <= 200) {
+		const uint8_t *p = (const uint8_t *)(uintptr_t)start;
+		printf("getlog after:");
+		for (uint32_t i = 0; i < end - start + 1 && i < 48; i++)
+			printf(" %02x", p[i]);
+		printf("\n");
 	}
 	if (inv_log_n && inv_log[inv_log_n - 1].start == start)
 		memcpy(inv_log[inv_log_n - 1].head, (const void *)(uintptr_t)start, end - start + 1 < 16 ? end - start + 1 : 16);
@@ -1804,6 +1878,8 @@ static int mdi_pump(void)
 		}
 		if (!quiet)
 			printf("mdi rx %08x %08x %08x %08x\n", d[0], d[1], d[2], d[3]);
+		if (((d[2] >> 24) & 0x1e) == 0x16)	/* the driver copied len + 10 bytes of the named buffer (mdi_rx_buffer) */
+			win_shadow_sync(d[3] - 0x140000u, (uint32_t)__builtin_bswap16(d[1] & 0xffff) + 10);
 		/* E5RT_RX_DUMP=1 (e72-linux): payload of DSP -> AP messages (type 16/17, already copied
 		 * into the window by the driver), first 64 bytes, at most 4000 lines */
 		{
@@ -1963,6 +2039,10 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 	}
 	if (buffers != 1)
 		dsp_get = 0;	/* direct window: nothing to copy */
+	else if (!getenv("E5RT_NO_DSP_CLEAN") && (win_shadow = malloc(0x80000u)) != NULL) {
+		memcpy(win_shadow, (const void *)(uintptr_t)DSP_BUF, 0x80000u);	/* the driver's snapshot */
+		printf("DSP window write-back on clean (E5RT_NO_DSP_CLEAN=1 turns it off)\n");
+	}
 	*(volatile uint32_t *)(uintptr_t)MDI_AP = st.ap;
 	*(volatile uint32_t *)(uintptr_t)MDI_DSP = (st.dsp & 0xffff0000) | (st.ap >> 16);
 	forwarded = st.ap & 31;
