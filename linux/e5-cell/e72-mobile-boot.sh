@@ -56,11 +56,14 @@ state starting
 # debug (e72-linux): E:\linux\cell\debug.env with E5RT_*=value lines (e.g. E5RT_TX_DUMP=1) turns the
 # runtime's own traces on for this boot: no E5RT_QUIET, bigger log. Read here, before the image dump, for
 # E5RT_REC (the flight recorder below): the runtime gets a file name in its place.
-QUIET=E5RT_QUIET=1 DBG_ENV= REC= REC_DIR= rt=
+# E5RT_FIFO=50 always (e72-linux): without SCHED_FIFO a preemption overflows the 32-byte SIM RX FIFO and the
+# firmware loses the SIM until reboot (docs: mobile.md); debug.env may set another priority.
+QUIET=E5RT_QUIET=1 FIFO=E5RT_FIFO=50 DBG_ENV= REC= REC_DIR= rt=
 if [ -r "$CELL/debug.env" ]; then
 	for v in $(tr -d '\r' < "$CELL/debug.env" | grep -E '^E5RT_[A-Z0-9_]+=[^ ]*$'); do
 		case "$v" in
 		E5RT_REC=*) REC=${v#E5RT_REC=} ;;	# the last one counts, as in env
+		E5RT_FIFO=*) FIFO=$v ;;
 		*) DBG_ENV="$DBG_ENV$v " ;;
 		esac
 	done
@@ -106,7 +109,7 @@ rec_start() {
 	log "recording into $REC_DIR"
 }
 rec_env() {	# debug.env for meta.txt: values only of the switches (flags, numbers, firmware addresses)
-	for v in $DBG_ENV E5RT_REC=$REC; do
+	for v in $FIFO $DBG_ENV E5RT_REC=$REC; do
 		case "${v%%=*}" in
 		E5RT_REC|E5RT_QUIET|E5RT_FIFO|E5RT_*_TRACE|E5RT_*_TRACE_OFF|E5RT_[TR]X_DUMP|E5RT_DUMP_RES) printf ' %s' "$v" ;;
 		E5RT_INV_LOG|E5RT_PERIPH_WATCH|E5RT_NO_*|E5RT_OS_CLOCK|E5RT_DSP_DIRECT|E5RT_MEAS_FILTER) printf ' %s' "$v" ;;
@@ -151,7 +154,7 @@ ip link set phonet0 up
 
 # own session (CPU autogroup) + nice -10, like the E5 (DSP answers within its 1 s budget at boot)
 cp "$CELL/e72rt" "$RUN/e72rt" && chmod 700 "$RUN/e72rt"	# run from tmpfs: vfat exec bits depend on the mount options
-setsid nice -n -10 env -i PATH="$PATH" $QUIET $DBG_ENV E5RT_IMEI_FILE="$RUN/imei" \
+setsid nice -n -10 env -i PATH="$PATH" $QUIET $FIFO $DBG_ENV E5RT_IMEI_FILE="$RUN/imei" \
 	E5RT_SIM_DEVICE=/dev/rapuyama-sim E5RT_OS_CLOCK=1 E5RT_SIM_STALL_FILE="$RUN/sim-stalled" \
 	${MEAS:+E5RT_MEAS_TAP="$MEAS"} ${MEAS_FILTER:+E5RT_MEAS_FILTER="$MEAS_FILTER"} \
 	"$RUN/e72rt" "$IMG" --mdi /dev/rapuyama-mdi --backend /dev/rapuyama-isi --seconds 0 \
