@@ -98,6 +98,11 @@ There is no CPU temperature sensor; Symbian's `thermalsensor.dll` reads the batt
   through the MDI rings and doorbells, to Linux through ISI/Phonet. It reaches Symbian only through 21 host
   wrappers; 5 of them are cache maintenance (only InvalidateDCache is used).
 - Before the handoff the loader turns the radio off (MTC_STATE_REQ RF_INACTIVE): the DSP is idle then.
+- DSP buffer window: the runtime gives the firmware a private copy. When the firmware switches the audio
+  path on, it writes 0x71a bytes of parameters at DSP address `0x140280` and cleans them
+  (CleanInvalidate). The runtime must write those bytes to the real window before reading the range back:
+  if they are lost, the DSP faults (report `e4 00 12`) the first time a downlink TBF is added to an uplink
+  one.
 - Sound: the DSP plays a PCM ring that it allocated when Symbian sent `0x30` once at boot (a second one
   faults the DSP). The table of its buffers is in `aamdaifdriver.ldd`'s `DMdaifDevice` (vtable
   `0x802dff50`, `+52` = 1, `+56` → {size, DSP address, 0} × 4); buffer 0 = `0x176c54` + `0xf000` on the
@@ -111,8 +116,6 @@ phone's MAC comes from the modem. None of them may be redistributed.
 
 ## Unresolved
 
-- The DSP fault 0x12 when a downlink TBF is added to a running uplink TBF (EGPRS), and 0x23 once in idle:
-  the DSP stops passing blocks and resets ~0.55 s after the reconfiguration. Messages, timing, buffers and
-  shared memory look the same as in the successful cases.
+- The DSP fault 0x23, seen once in idle (no data, no sound).
 - Headphones, microphone, in-call audio; Bluetooth (BC02 on UART at `0x20025a00`, IRQs 99–101); camera
   (`0x20034000`, IRQ 201); FM radio.
