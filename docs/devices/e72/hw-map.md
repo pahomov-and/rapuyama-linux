@@ -108,6 +108,20 @@ There is no CPU temperature sensor; Symbian's `thermalsensor.dll` reads the batt
   `0x802dff50`, `+52` = 1, `+56` → {size, DSP address, 0} × 4); buffer 0 = `0x176c54` + `0xf000` on the
   phones seen so far. The ACodec clock (CGC gate `0x22`) must be on.
 
+## Audio outputs
+
+| Output | Path | Linux | State |
+|---|---|---|---|
+| Loudspeaker | DSP → Gazoo H-bridge | audio server control `0c` = 4 | works |
+| Headphones | DSP → Gazoo XEARL/R → TPA6130A2 (I2C 1, `0x60`) | SD = GPIO 37; reg1 `0xc0` channels on, reg2 volume 0–63 | amplifier answers; output channel not yet verified |
+| Earpiece | DSP EANC port → TLV320AIC3254 (I2C 1, `0x18`) HPL/HPR, differential | reset = GPIO 104 | codec answers but gets no clock in playback mode |
+
+- On I2C 1 (high speed, `0x20032500`) a combined register read (write + repeated start) of the TPA6130A2
+  returns 0; a plain read works.
+- The modem firmware turns the codec clock on with `0xc0` at `0x20033084` (set register of `0x20033080`) and
+  sets the pin functions of `0x200318a0` (fields 6, 7 to 2); its AIC3254 register sequences: PLL from MCLK
+  38.4 MHz, DSP-mode 16-bit interface, left DAC → HPL, HPL → HPR.
+
 ## WLAN files
 
 TI WL1251, firmware "Rev 4.0.4.12.12" (200460 bytes, CRC32 `0x38a5a30d`, the same as the E5's), nvs 729
