@@ -165,6 +165,9 @@ log "modem runtime started (pid $rt, uptime $(up) s)"
 # mobile data (e72-linux utils/e72-gprsd.c): connects by itself once this script writes "registered",
 # reconnects after a loss; on/off and the APN in e72shell Settings (/etc/e72-mobile.conf). It forks.
 [ -x /usr/bin/e72-gprsd ] && /usr/bin/e72-gprsd && log "mobile data daemon e72-gprsd started"
+# SMS (e72-linux utils/e72-phoned.c): takes the SMS server's incoming route (Phonet object 0x07), stores
+# messages under /var/lib/e72-phone/sms; `e72-phoned send <number> <text>` sends. It forks.
+[ -x /usr/bin/e72-phoned ] && /usr/bin/e72-phoned && log "SMS daemon e72-phoned started"
 [ -n "$REC_DIR" ] && echo "start: uptime $(cut -d' ' -f1 "$UPTIME") s, e72rt pid $rt" >> "$REC_DIR/meta.txt"
 
 # log cap + death watch for the whole boot
