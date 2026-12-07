@@ -382,7 +382,8 @@ static void AudioRingFile(RRunBlob& aDev){
 	TBuf8<320> f;
 	f.Format(_L8("# the DSP's PCM buffers from Symbian's MDAIF table (DMdaifDevice at phys %08x), by LinuxE72\n"), found);
 	for(TInt k=0; k<4; ++k){f.AppendFormat(_L8("buffer%d=0x%x 0x%x\n"), k, tab[3*k+1], tab[3*k]);}
-	Lf(_L8("audio: %S"), &f);
+	L(_L8("audio: "));
+	L(f);	// not through Lf: its 128-byte buffer overflows on these ~220 bytes (USER 23, the app dies silently)
 	gFs.MkDirAll(KWlanDir);
 	Lf(_L8("audio: write=%d\n"), WriteFile(KAudioFile, f, KNullDesC8));
 }
