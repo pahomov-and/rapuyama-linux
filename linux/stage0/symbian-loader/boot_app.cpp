@@ -270,7 +270,7 @@ static TInt WlanMacRead(RTimer& aTimer, TDes8& aReply, TUint8* aMac){
 // [3] resource, [4..5] length - 6 (LE), [8] transaction, [9] message, [10..] data.
 const TUint8 KPnMtc=0x15;
 const TUint8 KMtcStateReq=0x01, KMtcStateResp=0x64, KMtcQueryReq=0x02, KMtcQueryResp=0x65;
-const TUint8 KMtcRfInactive=0x0a;
+const TUint8 KMtcNormal=0x01, KMtcRfInactive=0x0a;
 
 // one request on an open channel: the reply with aResp from aRes, or an error
 static TInt IscCall(RIscApi& aIsc, RTimer& aTimer, TUint8 aRes, TUint8 aTid, TUint8 aMsg,
@@ -321,15 +321,18 @@ static void RadioOff(){
 		Lf(_L8("radio: state %02x -> %02x, off\n"), r==KErrNone ? reply[10] : 0xff, r==KErrNone ? reply[11] : 0xff);
 		r=IscCall(isc, timer, KPnMtc, ++tid, KMtcStateReq, KMtcRfInactive, 0, KMtcStateResp, reply);
 		Lf(_L8("radio: MTC_STATE_REQ RF_INACTIVE=%d status %02x\n"), r, r==KErrNone ? reply[10] : 0xff);
-		// until the modem reports it (current and target RF_INACTIVE), at most 10 s
-		TInt i=0;
-		for(; r==KErrNone && i<20; ++i){
-			User::After(500000);
-			if(IscCall(isc, timer, KPnMtc, ++tid, KMtcQueryReq, 0, 0, KMtcQueryResp, reply)==KErrNone &&
-			   reply[10]==KMtcRfInactive && reply[11]==KMtcRfInactive){break;}
+		// until the modem reports it (current and target RF_INACTIVE), polled every 100 ms. The limit is
+		// time, not a count: a query the modem leaves unanswered takes KIscWait (3 s) by itself, so the
+		// wait ends at most one query (~3 s) after the 10 s
+		const TUint32 t0=User::NTickCount();
+		TBool off=EFalse;
+		while(r==KErrNone && !off && User::NTickCount()-t0<10000){
+			User::After(100000);
+			off=IscCall(isc, timer, KPnMtc, ++tid, KMtcQueryReq, 0, 0, KMtcQueryResp, reply)==KErrNone &&
+			   reply[10]==KMtcRfInactive && reply[11]==KMtcRfInactive;
 		}
-		Lf(_L8("radio: off after %d ms (state %02x %02x)\n"), (i+1)*500, reply.Length()>11 ? reply[10] : 0xff,
-			reply.Length()>11 ? reply[11] : 0xff);
+		Lf(_L8("radio: %s after %d ms (state %02x %02x)\n"), off ? "off" : "NOT off", (TInt)(User::NTickCount()-t0),
+			reply.Length()>11 ? reply[10] : 0xff, reply.Length()>11 ? reply[11] : 0xff);
 		User::After(1000000);   // let the DSP finish the last frames
 	}
 	isc.Close();
@@ -348,11 +351,16 @@ static void RadioOff(){
 // table sits in the object's page or the next one, at the page offset of its virtual address.
 _LIT(KAudioFile, "E:\\linux\\e72-audio");
 const TUint32 KMdaifVtbl=0x802dff50u;
+// a scan that finds nothing leaves E:\linux\e72-audio-none-<vtable>, so the 128 MB are not read on every
+// run; the name carries the vtable, so a build looking for another one scans again. Delete it to rescan
+static void AudioNoneName(TDes& aName){aName.Format(_L("E:\\linux\\e72-audio-none-%08x"), KMdaifVtbl);}
 static TBool RingEntryOk(const TUint32* aE){
 	return aE[0]>=0x1000 && aE[0]<=0x20000 && aE[1]>=0x140000 && aE[1]+aE[0]<=0x1ff000 && !(aE[1]&3) && aE[2]==0;
 }
 static void AudioRingFile(RRunBlob& aDev){
-	if(Exists(KAudioFile)){return;}
+	TBuf<40> none;
+	AudioNoneName(none);
+	if(Exists(KAudioFile) || Exists(none)){return;}
 	const TUint32 KStep=0x8000, KRead=KStep+0x2000;	// overlapping reads: an object near the end has its table
 	TUint8* buf=(TUint8*)User::Alloc(KRead);
 	if(!buf){return;}
@@ -378,7 +386,13 @@ static void AudioRingFile(RRunBlob& aDev){
 	}
 	User::Free(buf);
 	Lf(_L8("audio: MDAIF device %08x (%d ms)\n"), found, (TInt)(User::NTickCount()-t0));
-	if(!found){return;}
+	if(!found){
+		TBuf8<96> m;
+		m.Format(_L8("MDAIF vtable %08x not found in phys 10000000-17ff0000; delete this file to scan again\n"), KMdaifVtbl);
+		gFs.MkDirAll(KWlanDir);
+		Lf(_L8("audio: none marker write=%d\n"), WriteFile(none, m, KNullDesC8));
+		return;
+	}
 	TBuf8<320> f;
 	f.Format(_L8("# the DSP's PCM buffers from Symbian's MDAIF table (DMdaifDevice at phys %08x), by LinuxE72\n"), found);
 	for(TInt k=0; k<4; ++k){f.AppendFormat(_L8("buffer%d=0x%x 0x%x\n"), k, tab[3*k+1], tab[3*k]);}
@@ -580,8 +594,9 @@ static void Calibrate(RRunBlob& aDev){
 //                           that fails to come up resets the phone into Symbian, which then stays there.
 //   E:\linux\autoboot       "Boot Linux?" Linux / Symbian; Linux after 10 s without an answer.
 //   neither                 nothing: Symbian stays.
-// Either file may hold the seconds after power-on to wait first (default 40: Symbian brings the modem
-// up before the handoff). A run from the menu boots at once, as before, and puts the startup item in
+// The image is read into RAM right after the decision; then the loader waits until Symbian has brought
+// the modem up (WaitModem), at most until the seconds after power-on in the file (default 40), and only
+// then asks (autoboot). A run from the menu boots at once, as before, and puts the startup item in
 // the starter's folder if the installer did not (from the app's own copy). Every run is logged to
 // E:\linux\autoboot.log (creator, tick, startup item there or not).
 _LIT(KAutoOnce, "E:\\linux\\autoboot-once");
@@ -666,39 +681,126 @@ static TInt StartupItemCopy(){
 	return r;
 }
 
-// ETrue: go on and boot Linux; EFalse: stay in Symbian
-static TBool AutoStart(){
+// Only the decision; the wait comes later (WaitModem), once the image is in RAM. aUntil: the tick the
+// wait ends at the latest (the seconds from the file, counted from power-on)
+enum TAutoStart{EAutoSymbian, EAutoByHand, EAutoOnce, EAutoAsk};
+static TAutoStart AutoStart(TUint32& aUntil){
 	TUint32 tick=User::NTickCount();
 	TUint32 creator=User::CreatorSecureId().iId;
 	TBool item=Exists(KStartupItem), own=Exists(KStartupItemOwn);
 	AutoLog(_L8("tick=%u creator=%08x startup item %d own copy %d\n"), tick, creator, item, own);
 	if(creator!=KSidStarter && creator!=KSidStartupList){   // by hand: from the menu
 		if(!item && own){AutoLog(_L8("  startup item copied: %d\n"), StartupItemCopy());}
-		return ETrue;
+		return EAutoByHand;
 	}
 	TBool once=Exists(KAutoOnce), every=Exists(KAutoBoot);
 	if(!once && !every){
 		AutoLog(_L8("  at boot, no autoboot file: Symbian\n"));
-		return EFalse;
+		return EAutoSymbian;
 	}
 	TInt secs=ReadSecs(once ? KAutoOnce() : KAutoBoot(), 40);
 	if(once){gFs.Delete(KAutoOnce);}
-	TInt left=secs*1000-(TInt)User::NTickCount();
-	if(left>0){User::After(TTimeIntervalMicroSeconds32(left*1000));}
-	if(once){
-		AutoLog(_L8("  at boot, autoboot-once (%d s): Linux at tick %u\n"), secs, User::NTickCount());
-		return ETrue;
+	aUntil=(TUint32)secs*1000u;
+	AutoLog(_L8("  at boot, %s (at most %d s): loading the image\n"), once ? "autoboot-once" : "autoboot", secs);
+	return once ? EAutoOnce : EAutoAsk;
+}
+
+#ifdef RB_E72
+// PN_MTC state from a fresh channel: (current<<8)|target, or an error. The channel is opened for this one
+// query and closed again, so Symbian's own startup code never finds it held. A failed open is left alone
+// (RIscApi panics on Close/OpenCancel then, see WlanMacRead): its two small heap objects are not freed.
+// KOpenPending: the open did not complete in time and may still do so later; it is kept in gPendIsc/St
+const TInt KOpenPending=-10000;
+static RIscApi* gPendIsc;
+static TRequestStatus* gPendSt;
+static TInt MtcState(RTimer& aTimer, TUint8 aTid, TDes8& aReply, TInt aWaitMs){
+	TAny* m1=User::Alloc(sizeof(RIscApi));
+	TAny* m2=User::Alloc(sizeof(TRequestStatus));
+	if(!m1 || !m2){User::Free(m1); User::Free(m2); return KErrNoMemory;}
+	RIscApi& isc=*new(m1) RIscApi;
+	TRequestStatus& st=*new(m2) TRequestStatus;
+	TRequestStatus deadline;
+	isc.Open(0x20, st);
+	aTimer.After(deadline, TTimeIntervalMicroSeconds32((aWaitMs<KIscWait/1000 ? aWaitMs : KIscWait/1000)*1000));
+	TInt r=IscWait(st, deadline);
+	aTimer.Cancel(); User::WaitForRequest(deadline);
+	if(r==KErrTimedOut){gPendIsc=&isc; gPendSt=&st; return KOpenPending;}
+	if(r!=KErrNone){return r;}
+	r=IscCall(isc, aTimer, KPnMtc, aTid, KMtcQueryReq, 0, 0, KMtcQueryResp, aReply);
+	isc.Close();
+	User::Free(m1); User::Free(m2);
+	if(r==KErrNone && aReply.Length()<12){r=KErrCorrupt;}
+	return r==KErrNone ? (aReply[10]<<8)|aReply[11] : r;
+}
+#endif
+
+// The wait at power-on, while the image is already in RAM: until the modem is up under Symbian, at the
+// latest until aUntil (the old fixed wait). E72: up = PN_MTC answers and its current state is its target
+// state, NORMAL (radio on) or RF_INACTIVE (offline profile), so the modem has booted and is not switching.
+// Polled every 250 ms; a state change is logged. An open that stays pending is not tried again (it may
+// still complete and hold the channel): the rest of the time is waited out. Elsewhere: the fixed wait
+static void WaitModem(TUint32 aUntil){
+	const TUint32 t0=User::NTickCount();
+#ifdef RB_E72
+	RTimer timer;
+	TUint8* buf=(TUint8*)User::Alloc(1024);
+	if(buf && timer.CreateLocal()==KErrNone){
+		TPtr8 reply(buf, 0, 1024);
+		TUint8 tid=0x40;
+		TInt last=KMinTInt, polls=0;
+		TBool up=EFalse;
+		while(!up){
+			TInt left=(TInt)(aUntil-User::NTickCount());
+			if(left<=0){break;}
+			TInt s=MtcState(timer, ++tid, reply, left);
+			++polls;
+			up=s>=0 && (s>>8)==(s&0xff) && ((s&0xff)==KMtcNormal || (s&0xff)==KMtcRfInactive);
+			if(s!=last){
+				Lf(_L8("modem: tick %u, state %d (%04x)\n"), User::NTickCount(), s, s>=0 ? s : 0);
+				last=s;
+			}
+			if(s==KOpenPending){break;}
+			if(!up){User::After(250000);}
+		}
+		timer.Close();
+		Lf(_L8("modem: %s at tick %u after %d ms, %d poll(s)\n"), up ? "up" : "NOT up", User::NTickCount(),
+			(TInt)(User::NTickCount()-t0), polls);
+		User::Free(buf);
+		if(up){return;}
+	}else{
+		User::Free(buf);
 	}
-	TInt b=AskTimeout(_L("Boot Linux?"), _L("Linux starts in 10 s"), _L("Linux"), _L("Symbian"), 10);
-	AutoLog(_L8("  at boot, autoboot (%d s), answer %d: %s\n"), secs, b, b==1 ? "Symbian" : "Linux");
-	return b!=1;
+#endif
+	TInt left=(TInt)(aUntil-User::NTickCount());
+#ifdef RB_E72
+	// an open that completes late signals this thread: take that signal here (else the next
+	// WaitForRequest, the question or RadioOff, would wake early) and close the channel again
+	RTimer t;
+	if(gPendSt && left>0 && t.CreateLocal()==KErrNone){
+		TRequestStatus d;
+		t.After(d, TTimeIntervalMicroSeconds32(left*1000));
+		User::WaitForRequest(*gPendSt, d);
+		if(*gPendSt!=KRequestPending){
+			t.Cancel(); User::WaitForRequest(d);
+			Lf(_L8("modem: late open=%d at tick %u\n"), gPendSt->Int(), User::NTickCount());
+			if(gPendSt->Int()==KErrNone){gPendIsc->Close();}
+			gPendSt=NULL; gPendIsc=NULL;
+		}
+		t.Close();
+		left=(TInt)(aUntil-User::NTickCount());
+	}
+#endif
+	if(left>0){User::After(TTimeIntervalMicroSeconds32(left*1000));}
+	Lf(_L8("autoboot: waited %d ms, tick %u\n"), (TInt)(User::NTickCount()-t0), User::NTickCount());
 }
 #endif
 
 GLDEF_C TInt E32Main(){
 	if(gFs.Connect()!=KErrNone){return KErrGeneral;}
 #ifdef RB_AUTOSTART
-	if(!AutoStart()){FSCLOSE(); return KErrNone;}
+	TUint32 autoUntil=0;
+	const TAutoStart autoStart=AutoStart(autoUntil);
+	if(autoStart==EAutoSymbian){FSCLOSE(); return KErrNone;}
 #endif
 	if(gLog.Replace(gFs, KLog, EFileWrite)!=KErrNone){
 #ifdef RB_E5
@@ -796,6 +898,26 @@ GLDEF_C TInt E32Main(){
 		return KErrNotFound;
 	}
 
+#ifdef RB_AUTOSTART
+	// at power-on the image went in while Symbian was still bringing the modem up; now wait for that
+	// (at most until the seconds from the autoboot file), then ask if the file says so. Symbian chosen:
+	// closing the channel gives the image's pages back
+	if(autoStart==EAutoOnce || autoStart==EAutoAsk){
+		Lf(_L8("autoboot: image in at tick %u, the modem by tick %u at most\n"), User::NTickCount(), autoUntil);
+		WaitModem(autoUntil);
+		if(autoStart==EAutoAsk){
+			TInt b=AskTimeout(_L("Boot Linux?"), _L("Linux starts in 10 s"), _L("Linux"), _L("Symbian"), 10);
+			AutoLog(_L8("  answer %d at tick %u: %s\n"), b, User::NTickCount(), b==1 ? "Symbian" : "Linux");
+			if(b==1){
+				L(_L8("autoboot: Symbian chosen\n"));
+				dev.Close(); gLog.Close(); FSCLOSE();
+				return KErrNone;
+			}
+		}else{
+			AutoLog(_L8("  Linux at tick %u\n"), User::NTickCount());
+		}
+	}
+#endif
 #ifdef RB_CALIB
 	Calibrate(dev);
 #endif

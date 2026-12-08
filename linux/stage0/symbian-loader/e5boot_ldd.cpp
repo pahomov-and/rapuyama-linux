@@ -401,15 +401,28 @@ TInt DE5BootChan::AllocScatter(TUint32 aSize, TAny* a2){
 TInt DE5BootChan::LoadScatter(TUint32 aOff, const TUint8* aSrc, TUint32 aLen){
 	if(!iList){return KErrNotReady;}
 	if(aOff>iBootSize || aLen>iBootSize-aOff){return KErrArgument;}
+	// pass 1: back every slot of the block. a flush in front of each page's write
+	// is only needed once, after the LAST allocation (another symbian thread may
+	// free a page with dirty L1 lines at any time, and GetSlot may hand it to us)
+	TBool fresh=EFalse;
+	for(TUint32 o=aOff, l=aLen; l;){
+		TUint32 pg=o>>12, n=0x1000u-(o&0xfffu);
+		if(n>l){n=l;}
+		if(!iList[pg]){fresh=ETrue;}
+		// out of ram: the slots backed so far stay in iList unflushed and would no
+		// longer count as fresh, so this error must end the load: the app stops,
+		// and a new attempt starts with AllocScatter, which empties the list
+		if(!GetSlot(pg)){return -1000-(TInt)iGot;}
+		o+=n; l-=n;
+	}
+	// symbian's dirty lines in L1 are flushed once, before our data goes in
+	// uncached (see tramp_scatter.S); pages are ours now, nobody dirties them
+	if(fresh){asm volatile("mcr p15,0,%0,c7,c14,0"::"r"(0)); Dsb();}
+	// pass 2: one short uncached mapping per page
 	while(aLen){
 		TUint32 pg=aOff>>12, po=aOff&0xfffu, n=0x1000u-po;
 		if(n>aLen){n=aLen;}
-		TBool fresh=!iList[pg];
-		TPhysAddr p=GetSlot(pg);
-		if(!p){return -1000-(TInt)iGot;}
-		// the page may still have symbian's dirty lines in L1: flush them now,
-		// before our data goes in uncached (see tramp_scatter.S)
-		if(fresh){asm volatile("mcr p15,0,%0,c7,c14,0"::"r"(0)); Dsb();}
+		TPhysAddr p=iList[pg];
 		DPlatChunkHw* c=NULL;
 		TInt r=DPlatChunkHw::New(c, p, 0x1000, EMapAttrSupRw|EMapAttrFullyBlocking);
 		if(r!=KErrNone){return r;}
