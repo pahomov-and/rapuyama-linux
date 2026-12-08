@@ -539,6 +539,9 @@ static const struct { uint32_t base, size; } periph[] = {
 static uint32_t *periph_shadow[5];
 static uint16_t *periph_count[5];
 static unsigned periph_lines, periph_watch;
+/* e72-linux: kill -USR2 <e72rt> arms the watch without the message trace (e.g. right before a call) */
+static volatile sig_atomic_t periph_armed;
+static void periph_arm(int sig) { (void)sig; periph_armed = 1; }
 static uint64_t periph_summary;
 static void periph_init(void)
 {
@@ -972,6 +975,133 @@ static void hs_summary(void)
 	printf(" (dropped %u, printed %u, tx06 payloads %u)\n", hs_dropped, hs_printed, hs_txp);
 }
 
+#if FW_E72
+/* e72-linux: the earpiece and microphone codec TLV320AIC3254 (hw_audio_aic3254.c). Its register
+ * access c630787e(mode, reg, value) queues a HAL I2C request on port 3 and waits for the callback.
+ * Under the runtime every HAL I2C request is "queue full" (patches()), so as soon as a voice call
+ * became active the driver retried 40 times and asserted (hw_audio_aic3254.c:452, e72rt exit 120).
+ * The codec is on Linux's /dev/i2c-1 (the 7-bit address is in the driver's data, 0x18); the hook
+ * does the transfer itself, synchronously, so the driver needs no HAL callback. mode 0 = write
+ * (returns 1 when done), 1 = read (returns the byte; the driver's buffer gets it too). Separate
+ * write and read messages: a combined one (repeated start) reads 0 on this bus. Not in the flight
+ * recorder: a replay gets "written" / 0. */
+#define E72_AIC_REG	0xc630787eu
+#define E72_AIC_BLOCK	0xc6307970u	/* c6307970(buffer, length): buffer = first register, then the data */
+#define E72_AIC_DATA	0xc6826ee4u	/* +2: the transfer buffer, +4: the 7-bit I2C address */
+#define AIC_LOG_MAX	400
+#include <linux/i2c.h>
+#include <linux/i2c-dev.h>
+static int aic_fd = -1;
+static unsigned aic_logged, aic_errors;
+static int aic_xfer(uint16_t addr, uint8_t *buf, uint16_t len, int read)
+{
+	struct i2c_msg m = {.addr = addr, .flags = read ? I2C_M_RD : 0, .len = len, .buf = buf};
+	struct i2c_rdwr_ioctl_data d = {.msgs = &m, .nmsgs = 1};
+	if (aic_fd < 0)
+		aic_fd = open("/dev/i2c-1", O_RDWR | O_CLOEXEC);
+	return aic_fd < 0 || ioctl(aic_fd, I2C_RDWR, &d) < 0 ? -1 : 0;
+}
+static uint32_t aic_reg(uint32_t mode, uint32_t reg, uint32_t value)
+{
+	uint16_t addr = *(volatile uint16_t *)(uintptr_t)(E72_AIC_DATA + 4);
+	uint8_t b[2] = {(uint8_t)reg, (uint8_t)value};
+	int err = -1;
+	uint32_t ret = 0;
+	if (e72rr_replaying())
+		return mode == 0;
+	if (mode == 0) {
+		err = aic_xfer(addr, b, 2, 0);
+		ret = !err;
+	} else if (mode == 1) {
+		err = aic_xfer(addr, b, 1, 0);
+		if (!err)
+			err = aic_xfer(addr, b + 1, 1, 1);
+		ret = err ? 0 : b[1];
+		*(volatile uint8_t *)(uintptr_t)(E72_AIC_DATA + 2) = (uint8_t)ret;
+	}
+	if (err)
+		aic_errors++;
+	if (aic_logged < AIC_LOG_MAX || (err && aic_errors <= 20)) {
+		aic_logged++;
+		fprintf(stderr, "AIC3254 %02x: %s reg %02x %s %02x%s%s\n", addr, mode == 0 ? "write" : mode == 1 ? "read" : "mode?",
+			reg & 0xff, mode == 1 ? "->" : "=", mode == 1 ? ret : value & 0xff, err ? ", failed: " : "", err ? strerror(errno) : "");
+	}
+	return ret;
+}
+/* the coefficient tables (page 0x2e and up): one write of `len` bytes, the codec increments the register */
+static uint32_t aic_block(uint32_t buffer, uint32_t len)
+{
+	uint16_t addr = *(volatile uint16_t *)(uintptr_t)(E72_AIC_DATA + 4);
+	const uint8_t *b = (const uint8_t *)(uintptr_t)buffer;
+	if (e72rr_replaying())
+		return 1;
+	int err = len < 1 || len > 256 ? -1 : aic_xfer(addr, (uint8_t *)b, (uint16_t)len, 0);
+	if (err)
+		aic_errors++;
+	if (aic_logged < AIC_LOG_MAX || (err && aic_errors <= 20)) {
+		aic_logged++;
+		fprintf(stderr, "AIC3254 %02x: write %u byte(s) from reg %02x%s%s\n", addr, len, len ? b[0] : 0,
+			err ? ", failed: " : "", err ? strerror(errno) : "");
+	}
+	return 1;
+}
+/* The codec's clock: when speech starts the driver sets CGC+0x180 bits 6-7 through the set register
+ * CGC+0x184 and clears them through CGC+0x188 when it ends (CGC = pa 0x20032f00, so these are pa
+ * 0x20033080/84/88). That page (pa 0x20033000) is one e5rt fakes as RAM (c6033000), so the write
+ * never reached the clock: the earpiece stayed silent.
+ * Each main loop pass takes these two words (exchange with 0, so a repeated write is seen again)
+ * and writes their codec bits to the real registers through /dev/mem. Only bits 6-7: Linux owns
+ * the other clocks. Not in the flight recorder: a replay leaves the hardware alone. */
+#define E72_CGC_FAKE	0xc6033000u
+#define E72_CGC_PA	0x20033000u	/* the page; CGC+0x180 is at +0x80 in it */
+#define E72_CGC_CODEC	0xc0u
+static volatile uint32_t *cgc_real;
+static unsigned cgc_logged;
+static void cgc_forward(void)
+{
+	static int failed;
+	for (unsigned k = 0; k < 2; k++) {	/* +0x84 set, +0x88 clear */
+		uint32_t *fake = (uint32_t *)(uintptr_t)(E72_CGC_FAKE + 0x84 + 4 * k);
+		if (!(*(volatile uint32_t *)fake & E72_CGC_CODEC))
+			continue;
+		uint32_t v = __atomic_exchange_n(fake, 0, __ATOMIC_SEQ_CST) & E72_CGC_CODEC;
+		if (!v || e72rr_replaying() || failed)
+			continue;
+		if (!cgc_real) {
+			int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+			void *p = fd < 0 ? MAP_FAILED : mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, E72_CGC_PA);
+			if (fd >= 0)
+				close(fd);
+			if (p == MAP_FAILED) {
+				failed = 1;
+				fprintf(stderr, "codec clock: /dev/mem %08x: %s, not forwarded\n", E72_CGC_PA, strerror(errno));
+				continue;
+			}
+			cgc_real = p;
+		}
+		cgc_real[(0x84 + 4 * k) / 4] = v;
+		if (cgc_logged++ < 100)
+			printf("codec clock %u: %s %02x -> CGC+0x180 = %08x\n", (uint32_t)monotonic_ms(), k ? "off" : "on", v,
+			       cgc_real[0x80 / 4]);
+	}
+}
+static void aic_patch(void)
+{
+	static const unsigned char entry[] = {0xf7, 0xb5, 0x00, 0x20, 0x86, 0xb0, 0x02, 0x25};	/* push; movs r0,#0; sub sp,#0x18; movs r5,#2 */
+	if (memcmp((void *)(uintptr_t)E72_AIC_REG, entry, sizeof(entry)) ||
+	    *(const uint32_t *)(uintptr_t)0xc6307c64u != E72_AIC_DATA) {	/* the driver's literal of its data */
+		fprintf(stderr, "AIC3254 register access c630787e: unexpected code, not patched\n");
+		return;
+	}
+	isi_hook_redirect((void *)(uintptr_t)E72_AIC_REG, (uintptr_t)aic_reg, 0);
+	static const unsigned char block[] = {0xf3, 0xb5, 0x00, 0x24, 0x83, 0xb0, 0x0d, 0x46};	/* push; movs r4,#0; sub sp,#0xc; mov r5,r1 */
+	if (memcmp((void *)(uintptr_t)E72_AIC_BLOCK, block, sizeof(block)))
+		fprintf(stderr, "AIC3254 block write c6307970: unexpected code, not patched\n");
+	else
+		isi_hook_redirect((void *)(uintptr_t)E72_AIC_BLOCK, (uintptr_t)aic_block, 0);
+}
+#endif
+
 /* upstream prepare.py's code patches, at the E5 addresses (core-map.md) */
 static void patches(void)
 {
@@ -1011,6 +1141,7 @@ static void patches(void)
 		thumb16(i2c_req[i], 0x2000 | E72_I2C_QUEUE_FULL);	/* movs r0, #2 */
 		thumb16(i2c_req[i] + 2, 0x4770);	/* bx lr */
 	}
+	aic_patch();
 #endif
 	if (!memcmp((void *)FW(0xc6354a02u, E72_RESET_A_SITE), reset_a, sizeof(reset_a))) {
 		thumb16(FW(0xc6354a04, (E72_RESET_A_SITE+2u)), 0x46c0);
@@ -1333,6 +1464,55 @@ static void win_shadow_sync(uint32_t offset, uint32_t size)
 {
 	if (win_shadow && offset < 0x80000u && size <= 0x80000u - offset)
 		memcpy(win_shadow + offset, (const void *)(uintptr_t)(DSP_BUF + offset), size);
+}
+/* e72-linux, development: SIGUSR1 lists the window words that differ from win_shadow, i.e. what the
+ * firmware wrote for the DSP without a clean (so the DSP never got it); with /run/e72-mobile/winpush
+ * present the ranges are also pushed (RAPUYAMA_MDI_DSP_PUT) and the shadow follows. */
+static volatile sig_atomic_t win_diff_req;
+static void win_diff_signal(int sig) { (void)sig; win_diff_req = 1; }
+static void win_diff_report(int fd)
+{
+	const uint32_t *now = (const uint32_t *)(uintptr_t)DSP_BUF, *old = (const uint32_t *)(void *)win_shadow;
+	int push = access("/run/e72-mobile/winpush", F_OK) == 0;
+	unsigned ranges = 0, words = 0, pushed = 0;
+	if (!win_shadow) {
+		printf("windiff: no shadow (E5RT_NO_DSP_CLEAN?)\n");
+		return;
+	}
+	for (uint32_t w = 0; w < 0x80000u / 4;) {
+		if (now[w] == old[w]) {
+			w++;
+			continue;
+		}
+		uint32_t first = w, last = w;
+		while (w < 0x80000u / 4 && (now[w] != old[w] || w - last <= 4)) {	/* gaps up to 16 bytes join */
+			if (now[w] != old[w]) {
+				last = w;
+				words++;
+			}
+			w++;
+		}
+		uint32_t len = 4 * (last - first + 1);
+		if (ranges++ < 80) {
+			printf("windiff %06x+%x:", 0x140000u + 4 * first, len);
+			for (uint32_t i = 0; i < len && i < 32; i++)
+				printf(" %02x", ((const uint8_t *)now)[4 * first + i]);
+			printf(" (was");
+			for (uint32_t i = 0; i < len && i < 16; i++)
+				printf(" %02x", ((const uint8_t *)old)[4 * first + i]);
+			printf(")\n");
+		}
+		if (push) {
+			struct rapuyama_mdi_put put = {.offset = 4 * first, .size = len, .buffer = DSP_BUF + 4 * first};
+			if (!e72rr_ioctl(RR_S_DSP_PUT, fd, RAPUYAMA_MDI_DSP_PUT, &put)) {
+				win_shadow_sync(4 * first, len);
+				pushed += len;
+			}
+		}
+	}
+	printf("windiff %u: %u range(s), %u word(s) differ%s, %u byte(s) pushed\n", (uint32_t)monotonic_ms(), ranges, words,
+	       ranges > 80 ? " (first 80 listed)" : "", pushed);
+	fflush(stdout);
 }
 #define UL_TB_SIZE 0xa84u
 static int ul_put = 1;
@@ -2041,6 +2221,7 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 		dsp_get = 0;	/* direct window: nothing to copy */
 	else if (!getenv("E5RT_NO_DSP_CLEAN") && (win_shadow = malloc(0x80000u)) != NULL) {
 		memcpy(win_shadow, (const void *)(uintptr_t)DSP_BUF, 0x80000u);	/* the driver's snapshot */
+		signal(SIGUSR1, win_diff_signal);
 		printf("DSP window write-back on clean (E5RT_NO_DSP_CLEAN=1 turns it off)\n");
 	}
 	*(volatile uint32_t *)(uintptr_t)MDI_AP = st.ap;
@@ -2060,8 +2241,10 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 		send(p);
 		e72rr_alarm(0);
 	}
-	if (getenv("E5RT_PERIPH_WATCH"))
+	if (getenv("E5RT_PERIPH_WATCH")) {
 		periph_init();
+		signal(SIGUSR2, periph_arm);
+	}
 	if (packet_device) {
 		backend = e72rr_open(RR_S_OPEN_BACKEND, packet_device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 		if (backend < 0) {
@@ -2148,8 +2331,15 @@ static int serve(unsigned seconds)
 		if (msg_trace)
 			msg_trace_flush();
 		probe_flush();	/* the probe ring is only filled while the message trace is armed */
+#if FW_E72
+		cgc_forward();
+#endif
+		if (win_diff_req && !e72rr_replaying()) {
+			win_diff_req = 0;
+			win_diff_report(mdi);
+		}
 		if (periph_watch)
-			periph_check(msg_armed);
+			periph_check(msg_armed || periph_armed);
 		if (hs_trace)
 			hs_service(msg_armed);
 		while (inv_log_printed < inv_log_n) {
