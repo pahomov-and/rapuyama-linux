@@ -33,7 +33,7 @@ unless marked `V:` (Symbian kernel virtual).
 | `0x20400000` (+ `0x20033400`) | interrupt controller, 421 lines | `nokia,rapuyama-intc` | works |
 | `0x20500000` | L2 cache (L220) | `arm,l220-cache` | works |
 | `0x20040180` + `0x20033350` | system tick (IRQ 35), 32 kHz counter | `nokia,rapuyama-e5-timer` | works |
-| `0x20032f00` (+ `0x20020804`) | clock generator (CGC): gates, PLLs | `nokia,rapuyama-cgc` | works; gate `0x22` = ACodec (audio) |
+| `0x20032f00` (+ `0x20020804`) | clock generator (CGC): gates, PLLs | `nokia,rapuyama-cgc` | works; audio: resources `0x22` ACodec (gate `0x28`) and `0x21` DspSpi1 (gate `0x27`, cgc+`0x180` bit 4, the microphone's way to the DSP) |
 | `0x20032600`, `0x20033000` | CPU clock: PLL0 word `0x20032604` = `(M << 5) \| N`, f = 38.4 MHz × M / (N + 1); 192 MHz alternate source | `nokia,rapuyama-cpufreq` | 192 / 450 / 597 MHz at run time |
 | `0x20025800`, `0x20024800` | display (RFBI + graphics controller, IRQ 146), 320 × 240 | `nokia,rapuyama-e5-rfbi` | works |
 | `0x20031900` (+ `0x20033400`) | GPIO, 5 banks; keypad matrix | `nokia,rapuyama-gpio`, `-e5-keypad` | works |
@@ -43,8 +43,8 @@ unless marked `V:` (Symbian kernel virtual).
 | `0x20020600` | SPI 2 → WLAN TI WL1251 | `nokia,rapuyama-e5-spi`, `ti,wl1251` | works |
 | `0x20030700` (+ `0x200336c4` …) | CBUS to the PMIC (Gazoo), SoC watchdog | `nokia,rapuyama-wdt` | works |
 | `0x20032200` | I2C 0 (IRQ 150) | `nokia,rapuyama-i2c` | works |
-| `0x20032500` | I2C 3, high speed | `nokia,rapuyama-hs-i2c` | works |
-| `0x20038300` | SIM interface (IRQs 177–182) | `nokia,e5-sim-bridge` | works (modem runtime) |
+| `0x20032500` | I2C 3, high speed (Linux `/dev/i2c-1`) | `nokia,rapuyama-hs-i2c` | works |
+| `0x20038300` | SIM interface (IRQs 177–182) | `nokia,e5-sim-bridge` | works (modem runtime); the 32-byte receive FIFO is drained by the bridge while the card talks |
 | `0x20040280` | doorbells to the DSP (MDI) | `nokia,e5-mdi` | works |
 
 ## I2C devices
@@ -56,8 +56,12 @@ unless marked `V:` (Symbian kernel virtual).
 | I2C 0, `0x0f` | AKM AK8974 magnetometer (`WIA` `0x48`) | `asahi-kasei,ak8974` (IIO) | no interrupt bound by Symbian |
 | I2C 3, `0x29` | TAOS TSL2563 ambient light | `amstaos,tsl2563` | |
 | I2C 3, `0x6b` | TI bq24151 charger | `ti,bq24151` | Symbian leaves it in high impedance: clear it before charging |
+| I2C 3, `0x33` | TI LP5523 LED driver: keyboard light (channels 0–3), navi light (4–8) | userspace (`e72-lights`) | left running by Symbian |
+| I2C 3, `0x18` | TI TLV320AIC3254 voice codec | the modem firmware, the runtime does the transfers | see Audio outputs |
+| I2C 3, `0x60` | TI TPA6130A2 headphone amplifier | not driven yet (the firmware's requests are refused) | see Audio outputs |
 
-The modem firmware's own I2C requests are refused by the runtime: the charger bus belongs to Linux.
+The modem firmware's own I2C requests are refused by the runtime (the charger bus belongs to Linux), except
+the voice codec's: the runtime does those transfers itself on `/dev/i2c-1` (`linux/e5-cell/sim/e5rt-sim.c`).
 
 ## Keypad
 
@@ -79,7 +83,7 @@ handler `0x800b1c08`.
 - The modem firmware binds 21 lines itself: 19/21/23 MDI rx/tx/event and 177–182 SIM (served by the
   modem runtime under Linux), and 26, 32, 33, 36, 102, 105, 125–127, 153, 211, 246, 275, 288, 289
   (firmware timers, SPI/DMA-side counters at `0x2003042c`/`0x20030520`, GPIO banks; not served under
-  Linux, and registration, GPRS and sound work without them).
+  Linux, and registration, GPRS, calls and sound work without them).
 
 ## PMIC ADC (Gazoo)
 
@@ -106,17 +110,19 @@ There is no CPU temperature sensor; Symbian's `thermalsensor.dll` reads the batt
 - Sound: the DSP plays a PCM ring that it allocated when Symbian sent `0x30` once at boot (a second one
   faults the DSP). The table of its buffers is in `aamdaifdriver.ldd`'s `DMdaifDevice` (vtable
   `0x802dff50`, `+52` = 1, `+56` → {size, DSP address, 0} × 4); buffer 0 = `0x176c54` + `0xf000` on the
-  phones seen so far. The ACodec clock (CGC gate `0x22`) must be on.
+  phones seen so far. The ACodec clock (CGC resource `0x22`) must be on; for the microphone in calls also
+  DspSpi1 (`0x21`), which Symbian switches on only late in its boot.
 
 ## Audio outputs
 
 | Output | Path | Linux | State |
 |---|---|---|---|
 | Loudspeaker | DSP → Gazoo H-bridge | audio server control `0c` = 4 | works |
-| Headphones | DSP → Gazoo XEARL/R → TPA6130A2 (I2C 1, `0x60`) | SD = GPIO 37; reg1 `0xc0` channels on, reg2 volume 0–63 | amplifier answers; output channel not yet verified |
-| Earpiece | DSP EANC port → TLV320AIC3254 (I2C 1, `0x18`) HPL/HPR, differential | reset = GPIO 104 | codec answers but gets no clock in playback mode |
+| Headphones | DSP → Gazoo XEARL/R → TPA6130A2 (I2C 3, `0x60`) | SD = GPIO 37; reg1 `0xc0` channels on, reg2 volume 0–63 | amplifier answers; output channel not yet verified |
+| Earpiece | DSP EANC port → TLV320AIC3254 (I2C 3, `0x18`) HPL/HPR, differential | reset = GPIO 104; the codec clock (cgc+`0x180` bits 6–7) set for the firmware by the runtime | works in calls |
+| Microphones | digital microphones → AIC3254 ADC → DSP (EANC) | supply: PMIC 1.10 bit 4; clocks: DspSpi1 | works in calls |
 
-- On I2C 1 (high speed, `0x20032500`) a combined register read (write + repeated start) of the TPA6130A2
+- On I2C 3 (high speed, `0x20032500`) a combined register read (write + repeated start) of the TPA6130A2
   returns 0; a plain read works.
 - The modem firmware turns the codec clock on with `0xc0` at `0x20033084` (set register of `0x20033080`) and
   sets the pin functions of `0x200318a0` (fields 6, 7 to 2); its AIC3254 register sequences: PLL from MCLK
@@ -130,6 +136,6 @@ phone's MAC comes from the modem. None of them may be redistributed.
 
 ## Unresolved
 
-- The DSP fault 0x23, seen once in idle (no data, no sound).
-- Headphones, microphone, in-call audio; Bluetooth (BC02 on UART at `0x20025a00`, IRQs 99–101); camera
+- The DSP fault 0x23, seen twice in idle (no data, no sound), both at 597 MHz.
+- Headphones; Bluetooth (BC02 on UART at `0x20025a00`, IRQs 99–101); camera
   (`0x20034000`, IRQ 201); FM radio.
