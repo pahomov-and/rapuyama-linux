@@ -56,7 +56,7 @@ unless marked `V:` (Symbian kernel virtual).
 | I2C 0, `0x0f` | AKM AK8974 magnetometer (`WIA` `0x48`) | `asahi-kasei,ak8974` (IIO) | no interrupt bound by Symbian |
 | I2C 3, `0x29` | TAOS TSL2563 ambient light | `amstaos,tsl2563` | |
 | I2C 3, `0x6b` | TI bq24151 charger | `ti,bq24151` | Symbian leaves it in high impedance: clear it before charging |
-| I2C 3, `0x33` | TI LP5523 LED driver: keyboard light (channels 0–3), navi light (4–8) | userspace (`e72-lights`) | left running by Symbian |
+| I2C 3, `0x33` | TI LP5523 LED driver: keyboard light (channels 0–3), navi light (channels 6–7 = D7, D8, PWM 0x1c–0x1d, 10 mA; checked on the phone) | userspace (`e72-lights`) | left running by Symbian |
 | I2C 3, `0x18` | TI TLV320AIC3254 voice codec | the modem firmware, the runtime does the transfers | see Audio outputs |
 | I2C 3, `0x60` | TI TPA6130A2 headphone amplifier | not driven yet (the firmware's requests are refused) | see Audio outputs |
 
