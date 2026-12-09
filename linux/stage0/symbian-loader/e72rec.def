@@ -1,0 +1,3 @@
+; e72rec.dll exports (build_app.sh REC=1): ECOM wants ImplementationGroupProxy at ordinal 1
+EXPORTS
+	_Z24ImplementationGroupProxyRi @ 1 NONAME

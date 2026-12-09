@@ -23,6 +23,8 @@
 #     as e5_mobile_txt.h) -> E:\linux\3G-README.txt, IMEI/APN file dialog
 #   AUTOSTART=1 (with CAPTION) -> also private\101f875a\import\[uid].rsc: the starter runs the exe at
 #     every Symbian boot (the app decides itself whether to do anything, see boot_app.cpp RB_AUTOSTART)
+#   REC=1 (LinuxE72 only) -> also e72rec.dll + resource\plugins\e72rec.rsc in the same sis: an ECOM data
+#     recognizer that the AppArc server loads early in Symbian's boot; it starts the exe then (e72rec.cpp)
 #   EXE_CAPS=all-tcb ./build_app.sh ...  -> exe without TCB (needed to load a
 #     rom dll that lacks TCB, e.g. wlanhwinit.dll). default all
 set -e
@@ -118,6 +120,75 @@ rm -rf "$W"
 mkdir -p "$W/approot/sys/bin" "$W/approot/resource/apps" \
 	"$W/approot/private/10003a3f/import/apps"
 cp "$OUT/${NAME}_0x$UHEX.exe" "$OUT/$NAME.ldd" "$W/approot/sys/bin/"
+if [ -n "$REC" ]; then
+	# e72rec.dll: ECOM plugin (uid2 10009d8d), ordinal 1 = ImplementationGroupProxy (e72rec.def), imports apmime.dll
+	# through a dso made from driver/import/apmime.def (the ROM's ordinals). Capabilities: at least the
+	# AppArc server's (ProtServ), whose process loads it, and at most those of the dlls it imports from:
+	# the loader wants every dependency to have all of the importer's capabilities, and the ROM
+	# apmime/efsrv/euser lack TCB (0xffffe). With "all" it never loads (KErrPermissionDenied)
+	RUID=0xe1000078; RIMPL=0xe1000079
+	echo ">> $NAME: e72rec.dll (early start)"
+	"$E2E" --definput="$DRV/import/apmime.def" --dso="$OUT/apmime.dso" --linkas="apmime{000a0000}.dll"
+	$CXX "${COMMON[@]}" -D_UNICODE -o "$OUT/rec.o" "$HERE/e72rec.cpp"
+	$CXX "${COMMON[@]}" -D_UNICODE -x c++ -o "$OUT/uc_dll_cia.o" "$EKA/euser/epoc/arm/uc_dll.cia"
+	$LD "${LDFLAGS[@]}" --entry _E32Dll -u _E32Dll "$OUT/rec.o" "$OUT/uc_dll_cia.o" \
+		"$DRV/import/EUSER.dso" "$DRV/import/EFSRV.dso" "$OUT/apmime.dso" "$LIBGCC" -o "$OUT/rec.elf"
+	# one --libpath dir: elf2e32 in the build container loops forever on a "a;b" list
+	cp "$DRV/import/EUSER.dso" "$DRV/import/EFSRV.dso" "$OUT/"
+	"$E2E" --elfinput="$OUT/rec.elf" --output="$OUT/e72rec.dll" \
+		--targettype=PLUGIN --uid1=0x10000079 --uid2=0x10009d8d --uid3=$RUID \
+		--linkas="e72rec{000a0000}[${RUID#0x}].dll" --libpath="$OUT" \
+		--definput="$HERE/e72rec.def" --capability=all-tcb --compressionmethod=none
+	cp "$OUT/e72rec.dll" "$W/approot/sys/bin/"
+	# The SDK's dsos are newer than the E72 ROM (Symbian 9.3): an import past a ROM dll's last export
+	# makes the loader refuse the binary (KErrNotSupported), and AppArc then silently skips e72rec. Export
+	# counts of the ROM 081.003 dlls (artifacts/rom_core.bin)
+	python3 - "$OUT/e72rec.dll" "$OUT/${NAME}_0x$UHEX.exe" <<'PYEOF'
+import re, struct, sys
+last = {"euser": 2229, "efsrv": 351, "apmime": 118, "iscapi": 32}
+bad = []
+for path in sys.argv[1:]:
+	e = open(path, "rb").read()
+	n, code, imp = struct.unpack_from("<I", e, 0x54)[0], struct.unpack_from("<I", e, 0x64)[0], struct.unpack_from("<I", e, 0x6c)[0]
+	p = imp + 4
+	for _ in range(n):
+		off, num = struct.unpack_from("<II", e, p)
+		p += 8
+		dll = re.sub(r"\{.*", "", e[imp + off:e.index(b"\0", imp + off)].decode()).lower()
+		for o in struct.unpack_from("<%dI" % num, e, p):
+			ordinal = struct.unpack_from("<I", e, code + o)[0] & 0xffff
+			if ordinal > last.get(dll, 1 << 16):
+				bad.append("%s: %s ordinal %d > %d" % (path, dll, ordinal, last[dll]))
+		p += 4 * num
+if bad:
+	sys.exit("imports missing from the E72 ROM:\n  " + "\n  ".join(bad))
+PYEOF
+	mkdir -p "$W/approot/resource/plugins"
+	# the ECOM registration (registryinfo.rh REGISTRY_INFO): dll e72rec, interface 101f7d87 (data
+	# recognizers), one implementation. Compiled resource as ensymble's rscfile writes it
+	python3 - "$W/approot/resource/plugins/e72rec.rsc" "$RUID" "$RIMPL" <<'PYEOF'
+import struct, sys
+out, dll, impl = sys.argv[1], int(sys.argv[2], 0), int(sys.argv[3], 0)
+def crc(data):
+	c = 0
+	for b in data:
+		c ^= b << 8
+		for _ in range(8):
+			c = ((c << 1) ^ 0x1021) if c & 0x8000 else c << 1
+			c &= 0xffff
+	return c
+name = "LinuxE72 early start"		# even length: no padding byte before the text
+res = struct.pack("<IHIHIB", dll, 1, 0x101F7D87, 1, impl, 1)
+assert len(res) % 2 == 1		# the LTEXT length byte lands on an odd offset, the text on an even one
+res += struct.pack("<B", len(name)) + name.encode("utf-16-le")
+res += b"\0\0"				# LTEXT8 default_data, LTEXT8 opaque_data: empty
+uids = struct.pack("<III", 0x101f4a6b, 0x101F747D, dll)	# rsc file, ECOM_RESOURCE_FILE, the dll uid
+hdr = uids + struct.pack("<I", crc(uids[1::2]) << 16 | crc(uids[0::2]))
+hdr += struct.pack("<BH", 0, len(res)) + b"\0"	# flags, longest resource, unicode-compression bitmap
+start = len(hdr)
+open(out, "wb").write(hdr + res + struct.pack("<HH", start, start + len(res)))
+PYEOF
+fi
 if [ -n "$CAPTION" ]; then
 	ARGS=(python /ens/mkappres.py /ensroot /w/approot "$NAME" "$UID3" "$CAPTION")
 	if [ -n "$ICON" ]; then

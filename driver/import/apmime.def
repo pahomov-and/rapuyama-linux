@@ -1,0 +1,66 @@
+; apmime.dll exports used by linux/stage0/symbian-loader/e72rec.cpp, at the ordinals of the
+; E72 ROM (checked: the ROM recognizers Pk5Recognizer.dll / IRFileRecognizer.dll import 33, 41, 43/44).
+; elf2e32 wants every ordinal up to the last one: the others are ABSENT placeholders.
+; build_app.sh REC=1 makes apmime.dso from this file.
+EXPORTS
+	e72rec_apmime_unused_1 @ 1 NONAME ABSENT
+	e72rec_apmime_unused_2 @ 2 NONAME ABSENT
+	e72rec_apmime_unused_3 @ 3 NONAME ABSENT
+	e72rec_apmime_unused_4 @ 4 NONAME ABSENT
+	e72rec_apmime_unused_5 @ 5 NONAME ABSENT
+	e72rec_apmime_unused_6 @ 6 NONAME ABSENT
+	e72rec_apmime_unused_7 @ 7 NONAME ABSENT
+	e72rec_apmime_unused_8 @ 8 NONAME ABSENT
+	e72rec_apmime_unused_9 @ 9 NONAME ABSENT
+	e72rec_apmime_unused_10 @ 10 NONAME ABSENT
+	e72rec_apmime_unused_11 @ 11 NONAME ABSENT
+	e72rec_apmime_unused_12 @ 12 NONAME ABSENT
+	e72rec_apmime_unused_13 @ 13 NONAME ABSENT
+	e72rec_apmime_unused_14 @ 14 NONAME ABSENT
+	e72rec_apmime_unused_15 @ 15 NONAME ABSENT
+	e72rec_apmime_unused_16 @ 16 NONAME ABSENT
+	e72rec_apmime_unused_17 @ 17 NONAME ABSENT
+	e72rec_apmime_unused_18 @ 18 NONAME ABSENT
+	e72rec_apmime_unused_19 @ 19 NONAME ABSENT
+	e72rec_apmime_unused_20 @ 20 NONAME ABSENT
+	e72rec_apmime_unused_21 @ 21 NONAME ABSENT
+	e72rec_apmime_unused_22 @ 22 NONAME ABSENT
+	e72rec_apmime_unused_23 @ 23 NONAME ABSENT
+	e72rec_apmime_unused_24 @ 24 NONAME ABSENT
+	e72rec_apmime_unused_25 @ 25 NONAME ABSENT
+	e72rec_apmime_unused_26 @ 26 NONAME ABSENT
+	e72rec_apmime_unused_27 @ 27 NONAME ABSENT
+	e72rec_apmime_unused_28 @ 28 NONAME ABSENT
+	e72rec_apmime_unused_29 @ 29 NONAME ABSENT
+	e72rec_apmime_unused_30 @ 30 NONAME ABSENT
+	e72rec_apmime_unused_31 @ 31 NONAME ABSENT
+	e72rec_apmime_unused_32 @ 32 NONAME ABSENT
+	_ZN22CApaDataRecognizerType10Reserved_1Ev @ 33 NONAME
+	_ZN22CApaDataRecognizerType12DoRecognizeLERK7TDesC16RK6TDesC8 @ 34 NONAME
+	_ZN22CApaDataRecognizerType16PreferredBufSizeEv @ 35 NONAME
+	e72rec_apmime_unused_36 @ 36 NONAME ABSENT
+	e72rec_apmime_unused_37 @ 37 NONAME ABSENT
+	e72rec_apmime_unused_38 @ 38 NONAME ABSENT
+	e72rec_apmime_unused_39 @ 39 NONAME ABSENT
+	e72rec_apmime_unused_40 @ 40 NONAME ABSENT
+	_ZN22CApaDataRecognizerTypeC2E4TUidi @ 41 NONAME
+	e72rec_apmime_unused_42 @ 42 NONAME ABSENT
+	e72rec_apmime_unused_43 @ 43 NONAME ABSENT
+	_ZN22CApaDataRecognizerTypeD2Ev @ 44 NONAME
+	e72rec_apmime_unused_45 @ 45 NONAME ABSENT
+	e72rec_apmime_unused_46 @ 46 NONAME ABSENT
+	e72rec_apmime_unused_47 @ 47 NONAME ABSENT
+	e72rec_apmime_unused_48 @ 48 NONAME ABSENT
+	e72rec_apmime_unused_49 @ 49 NONAME ABSENT
+	e72rec_apmime_unused_50 @ 50 NONAME ABSENT
+	e72rec_apmime_unused_51 @ 51 NONAME ABSENT
+	e72rec_apmime_unused_52 @ 52 NONAME ABSENT
+	e72rec_apmime_unused_53 @ 53 NONAME ABSENT
+	e72rec_apmime_unused_54 @ 54 NONAME ABSENT
+	e72rec_apmime_unused_55 @ 55 NONAME ABSENT
+	e72rec_apmime_unused_56 @ 56 NONAME ABSENT
+	e72rec_apmime_unused_57 @ 57 NONAME ABSENT
+	e72rec_apmime_unused_58 @ 58 NONAME ABSENT
+	_ZN9TDataTypeC1ERK6TDesC8 @ 59 NONAME
+	e72rec_apmime_unused_60 @ 60 NONAME ABSENT
+	_ZN9TDataTypeC1Ev @ 61 NONAME

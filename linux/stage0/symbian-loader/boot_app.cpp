@@ -593,18 +593,30 @@ static void Calibrate(RRunBlob& aDev){
 //   E:\linux\autoboot-once  deleted, Linux boots without a question. For unattended test loops: a Linux
 //                           that fails to come up resets the phone into Symbian, which then stays there.
 //   E:\linux\autoboot       "Boot Linux?" Linux / Symbian; Linux after 10 s without an answer.
+//                           With the word "noask" in it (e.g. "90 noask"): Linux without a question at
+//                           every boot with this card in; Symbian then only without the card (or file).
 //   neither                 nothing: Symbian stays.
+//   E:\linux\symbian-once  deleted, Symbian stays at this one boot, whatever the files above say (the
+//                           desktop's "Reboot (Symbian)" writes it, e.g. to take a RAM dump in Symbian).
 // The image is read into RAM right after the decision; then the loader waits until Symbian has brought
-// the modem up (WaitModem), at most until the seconds after power-on in the file (default 40), and only
+// the modem up (WaitModem), at most until the seconds after power-on in the file (default 90), and only
 // then asks (autoboot). A run from the menu boots at once, as before, and puts the startup item in
 // the starter's folder if the installer did not (from the app's own copy). Every run is logged to
 // E:\linux\autoboot.log (creator, tick, startup item there or not).
 _LIT(KAutoOnce, "E:\\linux\\autoboot-once");
 _LIT(KAutoBoot, "E:\\linux\\autoboot");
+_LIT(KSymbianOnce, "E:\\linux\\symbian-once");
 _LIT(KAutoLog, "E:\\linux\\autoboot.log");
 _LIT(KStartupItem, "C:\\private\\101f875a\\import\\[e1000072].rsc");
 _LIT(KStartupItemOwn, "C:\\private\\e1000072\\autostart.rsc");
 const TUint32 KSidStarter=0x100059c9, KSidStartupList=0x101f875a;
+// The early start: e72rec.dll, a data recognizer the AppArc server (SID 10003a3f) loads while Symbian is
+// still starting, runs this exe with the argument "e72rec" (the starter's run comes 77-88 s after
+// power-on). Both runs happen at every boot: the first one to decide leaves D:\linuxe72-decided (the RAM
+// drive, gone at the next boot) and the other one quits
+const TUint32 KSidApparc=0x10003a3f;
+_LIT(KRecArg, "e72rec");
+_LIT(KDecided, "D:\\linuxe72-decided");
 
 static void AutoLog(TRefByValue<const TDesC8> aFmt, ...){
 	VA_LIST l;
@@ -623,22 +635,26 @@ static void AutoLog(TRefByValue<const TDesC8> aFmt, ...){
 	f.Close();
 }
 
-static TInt ReadSecs(const TDesC& aName, TInt aDef){
+// the seconds at the start of an autoboot file; aNoAsk: the word "noask" anywhere in its first 32 bytes
+static TInt ReadSecs(const TDesC& aName, TInt aDef, TBool& aNoAsk){
+	aNoAsk=EFalse;
 	RFile f;
 	if(f.Open(gFs, aName, EFileRead)!=KErrNone){return aDef;}
-	TBuf8<8> b;
+	TBuf8<32> b;
 	TInt r=f.Read(b);
 	f.Close();
 	if(r!=KErrNone){return aDef;}
+	aNoAsk=b.Find(_L8("noask"))>=0;
 	TInt v=0, n=0;
 	for(TInt i=0; i<b.Length() && b[i]>='0' && b[i]<='9'; ++i, ++n){v=v*10+(b[i]-'0');}
 	return (n>0 && v<=600) ? v : aDef;
 }
 
 // RNotifier query with a deadline: the button (0 = first) or -1 when nobody answered in time
+// -2: no notifier server (yet: early in the boot)
 static TInt AskTimeout(const TDesC& aLine1, const TDesC& aLine2, const TDesC& aBut1, const TDesC& aBut2, TInt aSecs){
 	RNotifier n;
-	if(n.Connect()!=KErrNone){return -1;}
+	if(n.Connect()!=KErrNone){return -2;}
 	TInt button=-1;
 	TRequestStatus s, ts;
 	n.Notify(aLine1, aLine2, aBut1, aBut2, button, s);
@@ -681,28 +697,75 @@ static TInt StartupItemCopy(){
 	return r;
 }
 
+// What became of e72rec at this boot, into the autoboot log: its own D:\e72rec.log lines (moved here, the
+// RAM drive is gone at the next boot) and its two files on C: there or not. Not in e72rec's own run: it
+// may still write that log then. (e72rec.dll cannot be loaded here to test it: this exe has TCB, the ROM
+// apmime.dll it imports from does not, so the loader refuses it in this process)
+_LIT(KRecLog, "D:\\e72rec.log");
+static void RecDiag(){
+	RFile f;
+	if(f.Open(gFs, KRecLog, EFileRead)==KErrNone){
+		TBuf8<100> b;	// + the prefix below: within AutoLog's 128
+		f.Read(b);
+		f.Close();
+		gFs.Delete(KRecLog);
+		AutoLog(_L8("  e72rec ran: %S"), &b);
+	}else{
+		AutoLog(_L8("  e72rec ran: no D:\\e72rec.log\n"));
+	}
+	AutoLog(_L8("  e72rec files: rsc %d dll %d\n"),
+		Exists(_L("C:\\resource\\plugins\\e72rec.rsc")), Exists(_L("C:\\sys\\bin\\e72rec.dll")));
+}
+
 // Only the decision; the wait comes later (WaitModem), once the image is in RAM. aUntil: the tick the
 // wait ends at the latest (the seconds from the file, counted from power-on)
 enum TAutoStart{EAutoSymbian, EAutoByHand, EAutoOnce, EAutoAsk};
 static TAutoStart AutoStart(TUint32& aUntil){
 	TUint32 tick=User::NTickCount();
 	TUint32 creator=User::CreatorSecureId().iId;
+	TBuf<32> arg;	// from e72rec: "e72rec <tick when the recognizer ran>"
+	if(User::CommandLineLength()<=arg.MaxLength()){User::CommandLine(arg);}
+	const TBool rec=creator==KSidApparc && arg.Left(KRecArg().Length())==KRecArg;
+	if(rec){
+		// this early the memory card may not be mounted yet: wait for it (at most 60 s), it holds the
+		// autoboot files, the log, the image
+		TVolumeInfo v;
+		for(TInt i=0; i<240 && gFs.Volume(v, EDriveE)!=KErrNone; ++i){User::After(250000);}
+	}
 	TBool item=Exists(KStartupItem), own=Exists(KStartupItemOwn);
-	AutoLog(_L8("tick=%u creator=%08x startup item %d own copy %d\n"), tick, creator, item, own);
-	if(creator!=KSidStarter && creator!=KSidStartupList){   // by hand: from the menu
+	TBuf8<40> arg8;	// arg (at most 32) + " (" + ")"
+	if(rec){arg8.Copy(arg); arg8.Insert(0, _L8(" ("));	arg8.Append(')');}
+	AutoLog(_L8("tick=%u creator=%08x%S startup item %d own copy %d\n"), tick, creator, &arg8, item, own);
+	if(!rec){RecDiag();}
+	if(!rec && creator!=KSidStarter && creator!=KSidStartupList){   // by hand: from the menu
 		if(!item && own){AutoLog(_L8("  startup item copied: %d\n"), StartupItemCopy());}
 		return EAutoByHand;
+	}
+	if(Exists(KDecided)){
+		AutoLog(_L8("  at boot, decided already at this boot: nothing to do\n"));
+		return EAutoSymbian;
+	}
+	{
+		RFile f;
+		if(f.Replace(gFs, KDecided, EFileWrite)==KErrNone){f.Close();}
+	}
+	if(Exists(KSymbianOnce)){
+		gFs.Delete(KSymbianOnce);
+		AutoLog(_L8("  at boot, symbian-once (deleted): Symbian\n"));
+		return EAutoSymbian;
 	}
 	TBool once=Exists(KAutoOnce), every=Exists(KAutoBoot);
 	if(!once && !every){
 		AutoLog(_L8("  at boot, no autoboot file: Symbian\n"));
 		return EAutoSymbian;
 	}
-	TInt secs=ReadSecs(once ? KAutoOnce() : KAutoBoot(), 40);
+	TBool noAsk;
+	TInt secs=ReadSecs(once ? KAutoOnce() : KAutoBoot(), 90, noAsk);
 	if(once){gFs.Delete(KAutoOnce);}
 	aUntil=(TUint32)secs*1000u;
-	AutoLog(_L8("  at boot, %s (at most %d s): loading the image\n"), once ? "autoboot-once" : "autoboot", secs);
-	return once ? EAutoOnce : EAutoAsk;
+	AutoLog(_L8("  at boot, %s (at most %d s): loading the image\n"),
+		once ? "autoboot-once" : noAsk ? "autoboot noask" : "autoboot", secs);
+	return (once || noAsk) ? EAutoOnce : EAutoAsk;
 }
 
 #ifdef RB_E72
@@ -906,7 +969,12 @@ GLDEF_C TInt E32Main(){
 		Lf(_L8("autoboot: image in at tick %u, the modem by tick %u at most\n"), User::NTickCount(), autoUntil);
 		WaitModem(autoUntil);
 		if(autoStart==EAutoAsk){
-			TInt b=AskTimeout(_L("Boot Linux?"), _L("Linux starts in 10 s"), _L("Linux"), _L("Symbian"), 10);
+			// started early (e72rec) the notifier server may not be up yet: try again for up to 60 s
+			TInt b=-2;
+			for(TInt i=0; i<60 && b==-2; ++i){
+				b=AskTimeout(_L("Boot Linux?"), _L("Linux starts in 10 s"), _L("Linux"), _L("Symbian"), 10);
+				if(b==-2){User::After(1000000);}
+			}
 			AutoLog(_L8("  answer %d at tick %u: %s\n"), b, User::NTickCount(), b==1 ? "Symbian" : "Linux");
 			if(b==1){
 				L(_L8("autoboot: Symbian chosen\n"));
