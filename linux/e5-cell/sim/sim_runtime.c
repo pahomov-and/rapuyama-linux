@@ -127,8 +127,10 @@ static uint32_t sim_timer_remaining(uint32_t handle){
 	return end>now ? end-now : 0;
 }
 static uint64_t sim_now;	/* e72-linux: the time of the last timer_service (no extra clock read) */
+static void sim_silence_check(void);
 static void timer_service(void){
 	uint64_t now=now_us(RR_S_CLK_HAL_SERVICE);counter(now);sim_now=now;
+	sim_silence_check();
 	for(unsigned int i=0;i<32;i++){
 		struct sim_timer *timer=&timers[i];
 		if(timer->deadline && timer->deadline<=now){
@@ -188,9 +190,14 @@ int isi_sim_map(void){
 }
 
 /* e72-linux: site = the recorder's call site; pc = the firmware instruction for RR_S_SIM_TRAP */
+static void sim_silence_watch(const struct isi_sim_reg *request);
 static int reg_io(unsigned int site,uint32_t pc,struct isi_sim_reg *request){
 	if(site==RR_S_SIM_TRAP){sim_io_recent=SIM_IO_ITERATIONS;}
-	if(device>=0){return site==RR_S_SIM_TRAP ? e72rr_sim_mmio(device,pc,request) : e72rr_ioctl(site,device,ISI_SIM_REG,request);}
+	if(device>=0){
+		int ret=site==RR_S_SIM_TRAP ? e72rr_sim_mmio(device,pc,request) : e72rr_ioctl(site,device,ISI_SIM_REG,request);
+		if(!ret){sim_silence_watch(request);}
+		return ret;
+	}
 	if(request->offset>=48 || request->size>4 || !request->size){errno=EINVAL;return -1;}
 	if(request->write){
 		if(request->offset==0x20){
@@ -480,6 +487,48 @@ static void gazoo_service(void){
 	}
 }
 
+/* e72-linux: the SIM link is lost until reboot: once on stderr and, live only, E5RT_SIM_STALL_FILE
+   (e72-mobile-boot.sh: $RUN/sim-stalled; e72-gprsd stops new attempts, the desktop says so) */
+static int sim_lost_reported;
+static void sim_lost_report(const char *why,uint32_t a,uint32_t b){
+	if(sim_lost_reported){return;}
+	sim_lost_reported=1;
+	fprintf(stderr,"SIM: %s; the firmware's SIM link is lost until reboot\n",why);
+	const char *flag=getenv("E5RT_SIM_STALL_FILE");
+	if(flag && *flag && !e72rr_replaying()){
+		FILE *f=fopen(flag,"w");
+		if(f){fprintf(f,"%u %04x\n",a,b);fclose(f);}
+	}
+}
+
+/* e72-linux: the card that stops answering (2026-12-09, rec/071 240.6 s, after a voice call; 2 calls of 13
+   that day). The firmware starts the card clock (reg 0x04 bit 0, 0x20a103), sends a command and gets no byte at
+   all; within 40 ms it writes 0x04 with bits 0xa00 (0x20aba3 x3, then 0x20aba2: its no-answer path) and never
+   talks to the card again, so nothing is left in the FIFO for sim_stall_check. Those bits were in no other
+   recording (rec/001-070: 0x04 only ever a102/a103). That write with no card byte for SIM_SILENT_US after it
+   = the link is lost; a byte from the card (FIFO level above 0 at a 0x28 read, or a 0x24 read) clears it.
+   Armed only once the card has answered in this run: with no SIM in the phone (the slot is under the battery, so
+   the card cannot go away while the phone runs) the activation may take the same path, and "lost until reboot"
+   would be wrong. Flight mode (MTC RF_INACTIVE) keeps the card polled (STATUS every 25 s, 0x04 only a102/a103,
+   rec on the card 007, 2026-12-09). Only watches: the firmware sees the same values, a replay does not diverge. */
+#define SIM_SILENT_US	60000000u
+static uint64_t sim_silent_since;
+static int sim_card_answered;
+static void sim_silence_watch(const struct isi_sim_reg *request){
+	if(request->write){
+		if(request->offset==4 && request->size==4 && (request->value&0xa00)==0xa00 && sim_card_answered && !sim_silent_since){sim_silent_since=sim_now ? sim_now : 1;}
+	}else if(request->offset==0x24 || (request->offset==0x28 && request->size>=2 && ((request->value&31)!=((request->value>>8)&31)))){
+		sim_silent_since=0;
+		sim_card_answered=1;
+	}
+}
+static void sim_silence_check(void){
+	if(sim_silent_since && sim_now-sim_silent_since>=SIM_SILENT_US){
+		sim_lost_report("the card gave no byte for 60 s after the firmware's no-answer path (reg 0x04 bits 0xa00)",0,0);
+		sim_silent_since=0;
+	}
+}
+
 /* e72-linux: the firmware's SIM driver has no timeout for a reply that stops: when the RX FIFO overflowed
    before its first read (the runtime got no cpu for 12 ms at the start of a 74-byte STATUS reply, the FIFO
    wrapped twice, rec/007 398.84 s; rec/003 154.0 s), it sees a few bytes, waits for the rest that will never
@@ -498,13 +547,10 @@ static void sim_stall_check(uint32_t value,uint32_t pending){
 	if(value!=last){last=value;since=sim_now;reads=0;return;}
 	if(++reads<SIM_STALL_READS || sim_now-since<SIM_STALL_US){return;}
 	reported=1;
-	fprintf(stderr,"SIM: receive stalled: %u byte(s) in the RX FIFO, pointers %04x unchanged for %u s; the firmware's SIM link is lost until reboot (RX FIFO overflow at the start of a card reply?)\n",
+	char why[160];
+	snprintf(why,sizeof(why),"receive stalled: %u byte(s) in the RX FIFO, pointers %04x unchanged for %u s (RX FIFO overflow at the start of a card reply?)",
 		pending,value,SIM_STALL_US/1000000);
-	const char *flag=getenv("E5RT_SIM_STALL_FILE");
-	if(flag && *flag && !e72rr_replaying()){
-		FILE *f=fopen(flag,"w");
-		if(f){fprintf(f,"%u %04x\n",pending,value);fclose(f);}
-	}
+	sim_lost_report(why,pending,value);
 }
 static int rx_batch_ready(uint32_t context){
 	uint32_t batch=word(context+0x50),depth=word(context+0x74);
