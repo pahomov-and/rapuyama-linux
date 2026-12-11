@@ -26,8 +26,9 @@
  *   c66c0000  probe page, 64 KB (E5RT_PROBES, e5rt-sim.c)
  *   c66d0000  FW_ENTRY_GUARD, one PROT_NONE page: an entry stack overflow faults here
  *   c66d1000  FW_ENTRY_STACK, 60 KB, grows down from c66e0000
- *   c66e0000  HOOK_PAGE: the veneers, 32 slots of 128 bytes, read-only + exec once installed
- *   c66e1000  HOOK_STACK, 60 KB, grows down from c66f0000 (an overflow faults on the veneer page)
+ *   c66e0000  HOOK_PAGE: the veneers, two pages, 64 slots of 128 bytes, read-only + exec once installed
+ *             (32 until the GPS hooks, gps_runtime.c, took the count past it)
+ *   c66e2000  HOOK_STACK, 56 KB, grows down from c66f0000 (an overflow faults on the veneer pages)
  *   c66f0000  MSG_TRACE_PAGE: the E5RT_MSG_TRACE trampoline (the firmware gets its address in r3)
  * No u suffix: the values are also pasted into assembler text. */
 #ifndef FW_ENTRY_H
@@ -38,8 +39,9 @@
 #define FW_ENTRY_STACK	0xc66d1000
 #define FW_ENTRY_TOP	0xc66e0000
 #define HOOK_PAGE	0xc66e0000
+#define HOOK_PAGE_SIZE	0x2000
 #define HOOK_SLOT	128
-#define HOOK_STACK	0xc66e1000
+#define HOOK_STACK	0xc66e2000
 #define HOOK_TOP	0xc66f0000
 #define MSG_TRACE_PAGE	0xc66f0000
 

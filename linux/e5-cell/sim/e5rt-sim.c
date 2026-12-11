@@ -53,6 +53,12 @@
 #include "thumb_redirect.h"
 #include "fw_entry.h"
 #include "e72rr.h"
+#if FW_E72
+#include "gps_runtime.h"	/* e72-linux: the GPS5350 for the firmware (gps_runtime.c) */
+#define POLL_TIMEOUT(t) gps_poll_timeout(t)	/* 5 ms while the GPS is powered (replay: not compared) */
+#else
+#define POLL_TIMEOUT(t) (t)
+#endif
 #include <ctype.h>
 #include <elf.h>
 #include <sys/auxv.h>
@@ -263,7 +269,7 @@ static unsigned hook_n, hook_page_mapped;
 unsigned int isi_hook_redirect(void *code, uintptr_t target, unsigned int flags)
 {
 	uint32_t size = (uintptr_t)hook_tpl_end - (uintptr_t)hook_tpl;
-	if (!hook_page_mapped || hook_n >= 0x1000 / HOOK_SLOT || size > HOOK_SLOT) {
+	if (!hook_page_mapped || hook_n >= HOOK_PAGE_SIZE / HOOK_SLOT || size > HOOK_SLOT) {
 		fprintf(stderr, "hook veneer for %p: %s\n", code, hook_page_mapped ? "page full" : "no page yet");
 		exit(1);
 	}
@@ -287,7 +293,7 @@ void fw_entry_init(void)
 	}
 	region(FW_ENTRY_STACK, FW_ENTRY_TOP - FW_ENTRY_STACK);
 	region(HOOK_STACK, HOOK_TOP - HOOK_STACK);
-	if (mmap((void *)(uintptr_t)HOOK_PAGE, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
+	if (mmap((void *)(uintptr_t)HOOK_PAGE, HOOK_PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC,
 		 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != (void *)(uintptr_t)HOOK_PAGE) {
 		fprintf(stderr, "map %08x (hook veneers): %s\n", HOOK_PAGE, strerror(errno));
 		exit(1);
@@ -296,7 +302,7 @@ void fw_entry_init(void)
 }
 void fw_entry_seal(void)
 {
-	if (mprotect((void *)(uintptr_t)HOOK_PAGE, 0x1000, PROT_READ | PROT_EXEC)) {
+	if (mprotect((void *)(uintptr_t)HOOK_PAGE, HOOK_PAGE_SIZE, PROT_READ | PROT_EXEC)) {
 		perror("mprotect hook veneers");
 		exit(1);
 	}
@@ -1135,13 +1141,15 @@ static void patches(void)
 	 * (phone xo2/xo5: the DSP keeps the radio session it had under Symbian). Development patch: NOP the
 	 * reset call, the parser continues with the next sub-block (no E6 twin, upstream never met it) */
 	static const unsigned char reset_a[] = {0x0a, 0x20, 0x83, 0xf0, FW(0xee, 0x36), FW(0xf8, 0xfd)};	/* movs r0,#0xa; bl c63d7be4 at c6354a02 */
-#if FW_E72	/* the charger I2C bus belongs to Linux (i2c3, bq2415x): every HAL I2C request = "queue full" (2) */
+#if FW_E72	/* the charger I2C bus belongs to Linux (i2c3, bq2415x): every HAL I2C request = "queue full" (2),
+		   except port 2 writes (the GPS): gps_patch() takes over the first entry */
 	static const uint32_t i2c_req[] = {E72_I2C_REQ_1, E72_I2C_REQ_2, E72_I2C_REQ_3, E72_I2C_REQ_4, E72_I2C_REQ_5, E72_I2C_REQ_6};
 	for (unsigned i = 0; i < sizeof(i2c_req) / sizeof(i2c_req[0]); i++) {	/* bytes checked by e72_fw_check */
 		thumb16(i2c_req[i], 0x2000 | E72_I2C_QUEUE_FULL);	/* movs r0, #2 */
 		thumb16(i2c_req[i] + 2, 0x4770);	/* bx lr */
 	}
 	aic_patch();
+	gps_patch();
 #endif
 	if (!memcmp((void *)FW(0xc6354a02u, E72_RESET_A_SITE), reset_a, sizeof(reset_a))) {
 		thumb16(FW(0xc6354a04, (E72_RESET_A_SITE+2u)), 0x46c0);
@@ -2135,6 +2143,28 @@ static int drain(void)
 	return 0;
 }
 
+/* e72-linux: one media 0x15 frame in hex from *spec (frames separated by ','), checked against its length
+ * field (little endian at 4, counting the bytes after the first 6): the offline probes E5RT_PROBE and
+ * E5RT_SOAK_SEND. Returns the length, 0 for a bad frame */
+static unsigned hex_frame(const char **spec, unsigned char *out, unsigned max)
+{
+	unsigned n = 0;
+	const char *p = *spec;
+	for (; *p && *p != ',' && n < max; n++) {
+		char h[3] = {p[0], p[1], 0};
+		out[n] = (unsigned char)strtoul(h, NULL, 16);
+		p += p[1] ? 2 : 1;
+	}
+	if (*p == ',')
+		p++;
+	*spec = p;
+	if (n < 10 || (unsigned)(out[4] | out[5] << 8) + 6 != n) {
+		fprintf(stderr, "frame of %u bytes, its length field says %u\n", n, n >= 6 ? (out[4] | out[5] << 8) + 6 : 0);
+		return 0;
+	}
+	return n;
+}
+
 /* SBIF RAM drives 9/10 (va cb600000 + cb67e000, 2 x 0x7e000) live at pa 0x11200000
  * (probe e5l2pt), below Linux RAM: map them read-only from /dev/mem and give the
  * firmware a private copy, the physical drives are never written (upstream
@@ -2257,7 +2287,7 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 	for (uint64_t end = monotonic_ms() + seconds * 1000ull; e72rr_iter(RR_S_ITER_LIVE, monotonic_ms() < end, checkpoint);) {
 		struct pollfd w[2] = {{.fd = mdi, .events = POLLIN | POLLPRI}, {.fd = isi_sim_fd(), .events = POLLIN}};
 		log_ms = (uint32_t)monotonic_ms();
-		if (e72rr_poll(RR_S_POLL_LIVE, w, isi_sim_embedded() ? 2 : 1, isi_sim_embedded() ? (int)isi_sim_timeout() : 100) < 0 && errno != EINTR)
+		if (e72rr_poll(RR_S_POLL_LIVE, w, isi_sim_embedded() ? 2 : 1, POLL_TIMEOUT(isi_sim_embedded() ? (int)isi_sim_timeout() : 100)) < 0 && errno != EINTR)
 			return 1;
 		e72rr_alarm(2);
 		sbif_service();
@@ -2267,6 +2297,9 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 		schedule();
 		if (mdi_pump() || drain())
 			return 1;
+#if FW_E72
+		gps_service();
+#endif
 		e72rr_alarm(0);
 	}
 	if (e72rr_ioctl(RR_S_MDI_STATUS_END, mdi, RAPUYAMA_MDI_STATUS, &st))
@@ -2286,7 +2319,7 @@ static int serve(unsigned seconds)
 	for (uint64_t end = monotonic_ms() + seconds * 1000ull;
 	     e72rr_iter(RR_S_ITER_SERVE, (!seconds || monotonic_ms() < end) && !hs_stop, checkpoint);) {
 		struct pollfd w[3] = {{.fd = mdi, .events = POLLIN | POLLPRI}, {.fd = backend, .events = POLLIN}, {.fd = isi_sim_fd(), .events = POLLIN}};
-		if (e72rr_poll(RR_S_POLL_SERVE, w, isi_sim_embedded() ? 3 : 2, isi_sim_embedded() ? (int)isi_sim_timeout() : 100) < 0 && errno != EINTR)
+		if (e72rr_poll(RR_S_POLL_SERVE, w, isi_sim_embedded() ? 3 : 2, POLL_TIMEOUT(isi_sim_embedded() ? (int)isi_sim_timeout() : 100)) < 0 && errno != EINTR)
 			return 1;
 		t_wake = now_us();
 		log_ms = (uint32_t)(t_wake / 1000);
@@ -2333,6 +2366,7 @@ static int serve(unsigned seconds)
 		probe_flush();	/* the probe ring is only filled while the message trace is armed */
 #if FW_E72
 		cgc_forward();
+		gps_service();
 #endif
 		if (win_diff_req && !e72rr_replaying()) {
 			win_diff_req = 0;
@@ -2695,8 +2729,22 @@ static int e5rt_main(int argc, char **argv)
 		for (unsigned t = 0; t < 48; t++)
 			guards += !stack_guard_broken(t);
 		printf("os soak: %u of 48 task stack guards intact\n", guards);
+		/* e72-linux: E5RT_SOAK_SEND=<hex frame>[,...]: host frames into the firmware at the start, the
+		 * replies printed by drain() (an offline test of a service, e.g. the GPS's resource 0x54) */
+		for (const char *spec = getenv("E5RT_SOAK_SEND"); spec && *spec;) {
+			static unsigned char frame[512];
+			unsigned n = hex_frame(&spec, frame, sizeof(frame));
+			if (!n)
+				return 1;
+			void *p = allocate(n);
+			if (!p)
+				return 1;
+			memcpy(p, frame, n);
+			send(p);
+			printf("os soak: sent a frame of %u bytes to resource %02x\n", n, frame[3]);
+		}
 		while (monotonic_ms() < end) {
-			poll(NULL, 0, isi_sim_timeout());
+			poll(NULL, 0, POLL_TIMEOUT((int)isi_sim_timeout()));
 			alarm(2);
 			sbif_service();
 			isi_sim_service();
@@ -2705,6 +2753,9 @@ static int e5rt_main(int argc, char **argv)
 			schedule();
 			if (drain())
 				return 1;
+#if FW_E72
+			gps_service();
+#endif
 			alarm(0);
 			rounds++;
 			for (unsigned t = 0; t < 48; t++) {
@@ -2764,22 +2815,34 @@ static int e5rt_main(int argc, char **argv)
 	if (argc == 3)
 		return !strcmp(argv[2], "--dsp-selftest") ? dsp_selftest() : dsp_tx_selftest();
 	if (getenv("E5RT_PROBE")) {	/* one request, then schedule rounds, dump everything that arrives */
-		unsigned char message[] = {0x15, 0, 0x6c, 0x15, 6, 0, 0, 0xa1, 1, 0xf0, 0x12, 0};
-		void *p = allocate(sizeof(message));
-		memcpy(p, message, sizeof(message));
-		send(p);
-		printf("after send: queue %u/%u/%u\n", q[16], q[17], q[28]);
-		for (unsigned round = 0; round < 20; round++) {
-			schedule();
-			while (q[16] != q[17]) {
-				unsigned char *r = receive();
-				printf("round %u reply:", round);
-				for (unsigned i = 0; i < 20; i++)
-					printf(" %02x", r[i]);
-				printf("\n");
-				release(r);
+		/* e72-linux: E5RT_PROBE=<hex frame>[,<hex frame>...] sends these instead of the MTC version request
+		 * (media 0x15 frames as the backend gets them: length little endian at 4), one after another, 20
+		 * rounds each; E5RT_PROBE_ROUNDS=<n> changes the 20; replies printed in full (up to 96 bytes) */
+		static unsigned char message[512] = {0x15, 0, 0x6c, 0x15, 6, 0, 0, 0xa1, 1, 0xf0, 0x12, 0};
+		const char *spec = getenv("E5RT_PROBE");
+		unsigned rounds = getenv("E5RT_PROBE_ROUNDS") ? (unsigned)strtoul(getenv("E5RT_PROBE_ROUNDS"), NULL, 0) : 20;
+		int custom = strlen(spec) > 2;
+		do {
+			unsigned n = 12;
+			if (custom && !(n = hex_frame(&spec, message, sizeof(message))))
+				return 1;
+			void *p = allocate(n);
+			memcpy(p, message, n);
+			send(p);
+			printf("sent %u bytes, queue %u/%u/%u\n", n, q[16], q[17], q[28]);
+			for (unsigned round = 0; round < rounds; round++) {
+				schedule();
+				while (q[16] != q[17]) {
+					unsigned char *r = receive();
+					unsigned len = (r[4] | r[5] << 8) + 6;
+					printf("round %u reply (%u):", round, len);
+					for (unsigned i = 0; i < len && i < 96; i++)
+						printf(" %02x", r[i]);
+					printf("\n");
+					release(r);
+				}
 			}
-		}
+		} while (custom && *spec);
 		return 0;
 	}
 	printf("host queue: head %u tail %u count %u\n", q[16], q[17], q[28]);
