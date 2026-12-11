@@ -52,8 +52,8 @@ unless marked `V:` (Symbian kernel virtual).
 | Bus, address | Chip | Linux | Notes |
 |---|---|---|---|
 | I2C 0, `0x33` | Avago ADBS-A320 optical trackpad | userspace (e72shell, `/dev/i2c-0`) | RESET GPIO 14, SHUTDOWN 13, MOTION 15 (IRQ 331) |
-| I2C 0, `0x1d` | ST LIS302DL accelerometer (`WHO_AM_I` `0x3b`) | `st,lis302dl` (IIO) | interrupt line not identified (see Interrupts) |
-| I2C 0, `0x0f` | AKM AK8974 magnetometer (`WIA` `0x48`) | `asahi-kasei,ak8974` (IIO) | no interrupt bound by Symbian |
+| I2C 0, `0x1d` | ST LIS302DL accelerometer (`WHO_AM_I` `0x3b`) | `st,lis302dl` (IIO) | INT1 GPIO 12 (IRQ 328), INT2 GPIO 44 (IRQ 360); not bound by Symbian |
+| I2C 0, `0x0f` | AKM AK8974 magnetometer (`WIA` `0x48`) | `asahi-kasei,ak8974` (IIO) | DRDY GPIO 40 (IRQ 356), INT GPIO 41 (IRQ 357); not bound by Symbian |
 | I2C 3, `0x29` | TAOS TSL2563 ambient light | `amstaos,tsl2563` | |
 | I2C 3, `0x6b` | TI bq24151 charger | `ti,bq24151` | Symbian leaves it in high impedance: clear it before charging |
 | I2C 3, `0x33` | TI LP5523 LED driver: keyboard light (channels 0–3), navi light (channels 6–7 = D7, D8, PWM 0x1c–0x1d, 10 mA; checked on the phone) | userspace (`e72-lights`) | left running by Symbian |
@@ -66,7 +66,8 @@ the voice codec's: the runtime does those transfers itself on `/dev/i2c-1` (`lin
 ## Keypad
 
 Rows (GPIO) 26 119 35 24 120 121 38 36, columns 61 60 59 58 62 57 56. Row interrupts go through the GPIO
-enable register.
+enable register: one level-low line per row, at the GPIO interrupt block's logical numbers (119/120/121 →
+101/102/103), the same lines Symbian binds (see Interrupts).
 
 ## Interrupts
 
@@ -76,7 +77,14 @@ handler `0x800b1c08`.
 - **GPIO → IRQ** as in the E5 map: the egpio handler `0x800a6fdc` gets the GPIO number. Bound on the E72:
   GPIO 15 → 331, 20–22 → 336–338, 24–26 → 340–342, 35/36/38 → 351/352/354, 66 → 382 (316 + n),
   119–122 → 303–306 (184 + n). Of these, 24 26 35 36 38 119 120 121 are keypad rows and 15 is the
-  trackpad's MOTION; 20, 21, 22, 25, 66 and 122 are left (the accelerometer's line is probably one of them).
+  trackpad's MOTION; 20, 21, 22, 25, 66 and 122 are left.
+- **Sensor lines** (found on the phone 2026-12-11, not bound by Symbian, which polls both sensors): each
+  output's polarity flipped over I2C while the raw state of the GPIO interrupt block was read
+  (`0x20033408 + 0x40 × bank`). LIS302DL INT1 = GPIO 12, INT2 = GPIO 44 (`CTRL_REG3` IHL and the
+  data-ready routing move exactly these bits); AK8974 DRDY = GPIO 40, INT = GPIO 41 (`CTRL2` DRDY polarity,
+  `INT_CTRL` polarity). Rising edges through the GPIO interrupt chip: INT1 and INT2 10 of 10 polarity
+  flips, DRDY 20 of 20 forced measurements. The LIS302DL's data-ready stays high under single-byte
+  reads spread over more than a sample period; a burst read of the outputs clears it.
 - Other Symbian bindings: 30 ISA kernel interface, 35 system tick, 99–101 Bluetooth UART, 128–130 SPI 3,
   146 display, 150 I2C 0, 173 MMC, 184–186 SPI 1, 191–193 SPI 2 (WLAN), 202 multimedia,
   276/277 power, 417–420 DMA.
