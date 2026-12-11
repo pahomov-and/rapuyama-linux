@@ -417,7 +417,7 @@ __attribute__((used, noreturn)) void e5rt_firmware_reset(uint32_t reason)
 	for (unsigned r = 0; r < 4; r++) {	/* what the caller was working on (e.g. the parsed message) */
 		uint32_t v = trap_regs[r];
 		fprintf(stderr, "r%u=%08x", r + 4, v);
-		if (v >= DATA + 16 && v + 112 <= DATA + DATA_SIZE)
+		if (v >= DATA + 16 && v <= DATA + DATA_SIZE - 112)	/* not v + 112: r4 = ffffff92 wrapped */
 			for (unsigned i = 0; i < 112; i++)
 				fprintf(stderr, "%s%02x", i % 16 ? " " : "\n  ", ((unsigned char *)(uintptr_t)(v - 16))[i]);
 		fprintf(stderr, "\n");
