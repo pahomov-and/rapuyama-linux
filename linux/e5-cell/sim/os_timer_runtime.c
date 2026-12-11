@@ -7,7 +7,8 @@
  *  - timer create returns the handle only (E6: delay<<32 | handle)
  *  - OS timer table c6832e8c, 237 ids (E6 c681fd48, 276), same 28-byte entries
  *  - Linux-owned energy timers belong to task 28 (E6 29); the watchdogs stopped at attach are
- *    id 172 of task 26 (E6 212 of task 27) and id 219 of task 34 (E6 266 of task 38: a 1 s
+ *    id 172 of task 26 (E6 212 of task 27; on the E72 kept: task 26's timer tick, see the attach) and
+ *    id 219 of task 34 (E6 266 of task 38: a 1 s
  *    supervision of a DSP request, c63c8951 sends 0x12 to dev 0x7c, a 0x12/0xda reply stops it,
  *    expiry = reset 9)
  *  - selftest timer 29 of task 2 (E6 62), energy timer 183 (E6 223)
@@ -191,11 +192,17 @@ void isi_os_timer_attach(void){
 	uint32_t config=*(uint32_t *)(uintptr_t)(SCHEDULER+0x20);
 	if(config<CODE_LO || config>CODE_HI-48*16 || *(uint32_t *)(uintptr_t)(config+ENERGY_TASK*16)!=FW(0xc6329389, E72_TASK28_ENTRY) || *(uint32_t *)(uintptr_t)(config+WATCHDOG_TASK*16)!=FW(0xc63ca065, E72_TASK26_ENTRY) || *(uint32_t *)(uintptr_t)(config+DSP_WATCHDOG_TASK*16)!=FW(0xc63c8b75, E72_TASK34_ENTRY)){invalid("unsupported task ownership");}
 	unsigned energy=0,watchdogs=0;
+	/* e72-linux: on the E72 id 172 is no watchdog. It is the tick of task 26's software timers
+	   (c63da5b2/c63dad62; its context c683c644[26] names id 172), and task 26 runs the location server
+	   and the GPS: stopped, the GPS power-up never reached its 10-tick timer (no E6 to the chip). The
+	   Symbian snapshot has it running; qemu --os-soak with it running: no reset. E5RT_STOP_TASK26=1 stops
+	   it as before (the E5 build still does). */
+	const char *s26=getenv("E5RT_STOP_TASK26");int keep26=FW(0,1) && !(s26 && !strcmp(s26,"1"));
 	for(unsigned i=0;i<IDS;i++){
 		const unsigned char *entry=os_entry(i);
 		if(entry[18]!=2){continue;}
 		if(entry[16]==ENERGY_TASK){fw_enter1(OS_STOP,i);energy++;}
-		else if((i==WATCHDOG_ID && entry[16]==WATCHDOG_TASK) || (i==DSP_WATCHDOG_ID && entry[16]==DSP_WATCHDOG_TASK)){fw_enter1(OS_STOP,i);watchdogs++;}
+		else if((i==WATCHDOG_ID && entry[16]==WATCHDOG_TASK && !keep26) || (i==DSP_WATCHDOG_ID && entry[16]==DSP_WATCHDOG_TASK)){fw_enter1(OS_STOP,i);watchdogs++;}
 	}
 	printf("os timers attached: copied=%u linux energy=%u watchdogs=%u\n",copied,energy,watchdogs);
 }

@@ -2218,6 +2218,9 @@ static void ramdrives_from_dump(const char *dir)
 }
 static int live(const char *device, int probe_dev, int probe_res, unsigned seconds, const char *packet_device)
 {
+#if FW_E72
+	gps_live();	/* the GPS hardware only here, on the phone (a replay still does no I/O) */
+#endif
 	if (ramdrives())
 		return 1;
 	sbif_attach();

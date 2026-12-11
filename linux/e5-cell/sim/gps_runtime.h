@@ -17,6 +17,10 @@
 #define GPS_RUNTIME_H
 /* in patches(), after the HAL I2C "queue full" patch (it replaces the first entry for port 2) */
 void gps_patch(void);
+/* live(), on the phone: the hooks may touch the hardware. Without it (qemu on the PC: --os-soak, the
+ * self-tests) nothing is opened, writes fail, pins are left alone: the PC's /dev/i2c-2 and /dev/mem are
+ * not the phone's */
+void gps_live(void);
 /* every main loop pass: pin 21 edges, received bytes, write completions */
 void gps_service(void);
 /* the main loop's poll timeout (ms), shortened while the GPS is powered */

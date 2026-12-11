@@ -2,10 +2,12 @@
 /* e72-linux: the GPS5350 for the modem firmware under e72rt (see gps_runtime.h).
  * Switches: E5RT_GPS=0 leaves the firmware as before (HAL I2C "queue full", pins unpatched);
  * E5RT_GPS_TRACE=1 prints every AI2 transfer in hex (the receiver's reports carry the position:
- * private data, off by default). */
+ * private data, off by default); E5RT_GPS_FAKE_RX=<hex>, offline only (qemu): every write succeeds
+ * and the chip "answers" these bytes, e.g. its real 35-byte reply to E6, to run the receive path. */
 #define _GNU_SOURCE
 #include "fwsel.h"
 #if FW_E72
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/i2c-dev.h>
@@ -39,6 +41,8 @@
 #define GPS_REQ_IRQ	0xc637e2a2u	/* pin 21 edge handler: starts (state 0) or stops (state 1) the slave receive */
 #define GPS_REQ_STATE	0xc6832010u	/* [c683200c + 4]: 1 = receiving, armed for the falling edge; 0 = for the rising */
 #define GPS_RX_CB	0xc637e5acu	/* the GPS's receive callback (what GPS_HAL_RX registers), for the log */
+#define GPS_RX_WAKE	0xc637e97cu	/* sends task 0x1a its "parcels to parse" message (the callback's, on an empty queue) */
+#define GPS_RX_SEQ	0xc6832422u	/* u8 next parcel number filled, u8 next to parse (c637e700) */
 #define GPS_NODE	0x38u		/* parcel node: u16 state (1 free, 0 HAL, 2 full), u16 seq << 8 | length, next, data */
 #define GPS_NODE_DATA	(GPS_NODE - 8u)
 #define GPS_OWN_ADDRESS	0x1f8u		/* the kernel's slave address for port 2 (10-bit) */
@@ -54,7 +58,7 @@
 #define WRITE_RETRY_MS	10
 #define LOG_MAX		2000
 
-static int on, trace;
+static int on, trace, io;	/* io: gps_live(), the phone; never the PC (qemu): its /dev/i2c-2, /dev/mem are not ours */
 static unsigned logged, refused_busy, write_failures, rx_bytes, rx_parcels, irqs;
 static int i2c_fd = -1, slave_fd = -1, req_fd = -1;
 static volatile uint32_t *mux;
@@ -101,6 +105,13 @@ static void gps_hex(const char *what, const uint8_t *b, unsigned n)
 		printf(" %02x", b[i]);
 	printf("%s\n", n > 96 ? " ..." : "");
 }
+void gps_live(void) { io = 1; }
+/* offline test bench (qemu only): E5RT_GPS_FAKE_RX=<hex> makes every write succeed and queues these
+ * bytes as the chip's answer, so the firmware's receive path runs without the phone */
+static uint8_t fake_reply[256], fake[2048];
+static unsigned fake_reply_len, fake_len, fake_pos;
+static int hw(void) { return io && !e72rr_replaying(); }
+
 static int fw_range(uint32_t a, uint32_t n, uint32_t lo)
 {
 	return a >= lo && n <= FW_HI - lo && a - lo <= FW_HI - lo - n;
@@ -214,18 +225,35 @@ static uint32_t node_free(unsigned *count)
 /* bytes from the kernel's buffer into free parcels, cb(3, length, node) each, then cb(4): what the HAL
  * does per parcel and at the STOP of the chip's write. With no free parcel the bytes wait in the
  * kernel (4 KB) until the GPS task has parsed some: the HAL would drop them (cb 7, an error) */
+static ssize_t rx_read(uint8_t *b, size_t want)
+{
+	if (hw())
+		return read(slave_fd, b, want);
+	size_t n = fake_len - fake_pos;
+	if (!n) {
+		errno = EAGAIN;
+		return -1;
+	}
+	if (n > want)
+		n = want;
+	memcpy(b, fake + fake_pos, n);
+	fake_pos += (unsigned)n;
+	if (fake_pos == fake_len)
+		fake_pos = fake_len = 0;
+	return (ssize_t)n;
+}
 static void rx_deliver(void)
 {
 	static uint8_t b[64 * GPS_NODE_DATA];
 	unsigned delivered = 0;
-	while (rx.cb && slave_fd >= 0) {
+	while (rx.cb && (slave_fd >= 0 || !hw())) {
 		unsigned free;
 		if (!node_free(&free))
 			break;
 		size_t want = (size_t)free * rx.parcel;
 		if (want > sizeof(b))
 			want = sizeof(b);
-		ssize_t n = read(slave_fd, b, want);
+		ssize_t n = rx_read(b, want);
 		if (n <= 0) {
 			if (n < 0 && errno != EAGAIN)
 				gps_log("slave read: %s\n", strerror(errno));
@@ -251,6 +279,14 @@ static void rx_deliver(void)
 	}
 	if (delivered && rx.cb)
 		fw_enter3(rx.cb, 4, 0, 0);
+	/* The callback wakes the task (on an empty queue) before it marks the parcel full and counts it:
+	 * from the HAL's interrupt the message waits until the interrupt returns, from here the task runs
+	 * at once, finds nothing and is never woken again (offline with E5RT_GPS_FAKE_RX: the chip's answer
+	 * to E6 never parsed, E6 resent every 2 s). So wake it again once the parcels are in; on an empty
+	 * queue c637e700 returns at once. */
+	const volatile uint8_t *seq = (const volatile uint8_t *)(uintptr_t)GPS_RX_SEQ;
+	if (delivered && rx.cb && seq[0] != seq[1])
+		fw_enter0(GPS_RX_WAKE | 1);
 }
 
 /* ---- hooks (firmware -> C) ---- */
@@ -259,6 +295,23 @@ static void write_try(void)
 	struct i2c_msg m = {.addr = wr.addr, .flags = 0, .len = wr.len, .buf = wr.buf};
 	struct i2c_rdwr_ioctl_data d = {.msgs = &m, .nmsgs = 1};
 	wr.tries++;
+	if (!hw() && fake_reply_len && !e72rr_replaying()) {
+		wr.done = 1;
+		gps_hex("tx", wr.buf, wr.len);
+		if (fake_len + fake_reply_len <= sizeof(fake)) {
+			memcpy(fake + fake_len, fake_reply, fake_reply_len);
+			fake_len += fake_reply_len;
+		}
+		return;
+	}
+	if (!hw()) {	/* offline (qemu): the firmware sees a failed write, nothing is opened */
+		static unsigned n;
+		wr.done = -1;
+		write_failures++;
+		if (n++ < 20)
+			gps_log("write of %u bytes to %02x: no GPS off the phone, failed\n", wr.len, wr.addr);
+		return;
+	}
 	if (i2c_fd < 0)
 		i2c_fd = open("/dev/i2c-2", O_RDWR | O_CLOEXEC);
 	if (i2c_fd >= 0 && ioctl(i2c_fd, I2C_RDWR, &d) >= 0) {
@@ -327,7 +380,7 @@ static uint32_t hal_rx(uint32_t port, uint32_t cb, uint32_t chain, uint32_t parc
 	rx.cb = cb;
 	rx.chain = chain;
 	rx.parcel = parcel;
-	if (!e72rr_replaying())
+	if (hw())
 		slave_open();
 	gps_log("receive on: parcels of %u\n", parcel);
 	return 0;
@@ -341,7 +394,7 @@ static uint32_t hal_own_address(uint32_t port)
 }
 static uint32_t pin_level(uint32_t pin)
 {
-	if (pin == PIN_REQ && !e72rr_replaying()) {
+	if (pin == PIN_REQ && hw()) {
 		int l = req_level();
 		return l > 0;
 	}
@@ -352,7 +405,7 @@ static uint32_t pin_level(uint32_t pin)
 }
 static uint32_t ts_gpio(uint32_t level)
 {
-	if (!e72rr_replaying()) {
+	if (hw()) {
 		mux_write(0x878, 0x7000);
 		gpio_out(PIN_TS, level != 0);
 	}
@@ -363,7 +416,7 @@ static uint32_t ts_gpio(uint32_t level)
 }
 static uint32_t ts_alt(void)
 {
-	if (!e72rr_replaying()) {
+	if (hw()) {
 		mux_write(0x878, 0x7000);
 		mux_write(0x874, 0x3000);
 	}
@@ -374,7 +427,7 @@ static uint32_t ts_alt(void)
 }
 static uint32_t gps_init(void)
 {
-	if (!e72rr_replaying()) {
+	if (hw()) {
 		mux_write(0x8d8, 0x700);
 		mux_write(0x8d4, 0x100);
 		gpio_out(PIN_RESET, 0);
@@ -388,7 +441,7 @@ static uint32_t gps_init(void)
 static uint32_t gps_on(void)
 {
 	*(volatile uint32_t *)(uintptr_t)GPS_REQ_STATE = 1;
-	if (!e72rr_replaying()) {
+	if (hw()) {
 		gpio_out(PIN_RESET, 1);
 		slave_open();
 		req_last = req_level();
@@ -400,7 +453,7 @@ static uint32_t gps_on(void)
 static uint32_t gps_off(void)
 {
 	req_armed = 0;
-	if (!e72rr_replaying()) {
+	if (hw()) {
 		gpio_out(PIN_RESET, 0);
 		slave_close();
 	}
@@ -475,7 +528,20 @@ void gps_patch(void)
 		return;
 	}
 	trace = getenv("E5RT_GPS_TRACE") && !strcmp(getenv("E5RT_GPS_TRACE"), "1");
+	for (const char *h = getenv("E5RT_GPS_FAKE_RX"); h && *h && fake_reply_len < sizeof(fake_reply);) {
+		unsigned v;
+		if (isspace((unsigned char)*h) || *h == ',') {
+			h++;
+			continue;
+		}
+		if (sscanf(h, "%2x", &v) != 1 || !isxdigit((unsigned char)h[1]))
+			break;
+		fake_reply[fake_reply_len++] = (uint8_t)v;
+		h += 2;
+	}
+	static const unsigned char wake[] = {0x0f, 0x49, 0x1a, 0x20, 0x10, 0xb5};	/* ldr r1,=msg; movs r0,#0x1a; push */
 	if (memcmp((const void *)(uintptr_t)GPS_REQ_IRQ, irq, sizeof(irq)) ||
+	    memcmp((const void *)(uintptr_t)GPS_RX_WAKE, wake, sizeof(wake)) ||
 	    *(const uint32_t *)(uintptr_t)0xc637e3bcu != GPS_REQ_STATE - 4) {	/* the handler's literal */
 		fprintf(stderr, "gps: edge handler c637e2a2: unexpected code, GPS not forwarded\n");
 		return;
