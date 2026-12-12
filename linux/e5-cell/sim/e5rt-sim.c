@@ -1631,6 +1631,123 @@ static void tx_scan(const uint8_t *b, uint32_t size)
 		}
 	}
 }
+/* e72-linux: the cells the modem measures, for e72shell's Mobile network screen (a read-only copy of messages
+ * that pass anyway; docs/dsp-mdi-interface.md):
+ *   fw -> DSP f0/0f  BA list: body [4..] ARFCN pairs (big-endian) up to ffff, the serving one first when present
+ *   DSP -> fw f0/83  RXLEV report: body [2] the serving cell (signed dBm), [8] one more value, [9 + i] the level of
+ *                    BA entry i (signed dBm; 0x80 none, about -112 = noise)
+ *   fw -> DSP f0/02  channel activation, [10] 04 = idle: [11] BSIC, [20..21] ARFCN of the serving cell
+ *   fw -> DSP f0/11  [10] 03 = synchronise to a neighbour: [11] BSIC, [16..17] ARFCN
+ * Every 2 s, when something new came, to /run/e72-mobile/cells: "serving <arfcn> <bsic|-> <dBm>", then one line per
+ * neighbour heard (above -110 dBm), strongest first: "<arfcn> <bsic|-> <dBm>". No cell identity in it.
+ * E5RT_CELLS=<file> writes it elsewhere (a replay on the PC). */
+#define NC_MAX 32
+static struct {
+	uint16_t ba[NC_MAX];
+	int nba, fresh;
+	int8_t lev[NC_MAX];
+	uint16_t bsic_arfcn[NC_MAX];
+	uint8_t bsic[NC_MAX];
+	int nbsic;
+	int serving_arfcn, serving_bsic, serving_lev;
+	uint64_t written;
+} nc = {.serving_arfcn = -1, .serving_bsic = -1, .serving_lev = 0};
+
+static void nc_bsic(unsigned arfcn, unsigned bsic)
+{
+	for (int i = 0; i < nc.nbsic; i++)
+		if (nc.bsic_arfcn[i] == arfcn) {
+			nc.bsic[i] = (uint8_t)bsic;
+			return;
+		}
+	if (nc.nbsic < NC_MAX) {
+		nc.bsic_arfcn[nc.nbsic] = (uint16_t)arfcn;
+		nc.bsic[nc.nbsic++] = (uint8_t)bsic;
+	}
+}
+
+/* fw -> DSP: [3] resource, [9] message id, [10..] body */
+static void nc_tx(const uint8_t *b, uint32_t size)
+{
+	if (size < 12 || b[3] != 0xf0)
+		return;
+	if (b[9] == 0x0f) {
+		int n = 0;
+		for (uint32_t o = 14; o + 1 < size && n < NC_MAX; o += 2) {
+			unsigned v = b[o] << 8 | b[o + 1];
+			if (v == 0xffff)
+				break;
+			nc.ba[n++] = (uint16_t)v;
+		}
+		if (n) {
+			nc.nba = n;
+			memset(nc.lev, 0x80, sizeof(nc.lev));
+		}
+	} else if (b[9] == 0x02 && size >= 22 && b[10] == 0x04) {
+		nc.serving_bsic = b[11] & 0x3f;
+		nc.serving_arfcn = b[20] << 8 | b[21];
+	} else if (b[9] == 0x11 && size >= 18 && b[10] == 0x03)
+		nc_bsic(b[16] << 8 | b[17], b[11] & 0x3f);
+}
+
+/* DSP -> fw: [7] resource, [13] message id, [14..] body */
+static void nc_rx(const uint8_t *p, uint32_t len)
+{
+	if (len < 22 || p[7] != 0xf0 || p[13] != 0x83)
+		return;
+	const uint8_t *body = p + 14;
+	uint32_t n = len - 14;
+	nc.serving_lev = (int8_t)body[2];
+	if (nc.nba && n >= 9 + (uint32_t)nc.nba)
+		for (int i = 0; i < nc.nba; i++)
+			nc.lev[i] = (int8_t)body[9 + i];
+	nc.fresh = 1;
+}
+
+static void nc_flush(void)
+{
+	uint64_t now = monotonic_ms();
+	if (!nc.fresh || now - nc.written < 2000)
+		return;
+	nc.written = now;
+	nc.fresh = 0;
+	char out[1024];
+	int k = 0;
+	char bs[12] = "-";
+	if (nc.serving_bsic >= 0)
+		snprintf(bs, sizeof(bs), "%d", nc.serving_bsic);
+	k += snprintf(out + k, sizeof(out) - k, "serving %d %s %d\n", nc.serving_arfcn, bs, nc.serving_lev);
+	int idx[NC_MAX], m = 0;
+	for (int i = 0; i < nc.nba; i++)
+		if (nc.ba[i] != nc.serving_arfcn && nc.lev[i] > -110 && nc.lev[i] < 0)
+			idx[m++] = i;
+	for (int i = 1; i < m; i++)	/* strongest first */
+		for (int j = i; j > 0 && nc.lev[idx[j]] > nc.lev[idx[j - 1]]; j--) {
+			int t = idx[j];
+			idx[j] = idx[j - 1];
+			idx[j - 1] = t;
+		}
+	for (int i = 0; i < m && k < (int)sizeof(out) - 32; i++) {
+		snprintf(bs, sizeof(bs), "-");
+		for (int j = 0; j < nc.nbsic; j++)
+			if (nc.bsic_arfcn[j] == nc.ba[idx[i]])
+				snprintf(bs, sizeof(bs), "%d", nc.bsic[j]);
+		k += snprintf(out + k, sizeof(out) - k, "%d %s %d\n", nc.ba[idx[i]], bs, nc.lev[idx[i]]);
+	}
+	static char path[256], tmp[260];
+	if (!path[0]) {
+		const char *e = getenv("E5RT_CELLS");
+		snprintf(path, sizeof(path), "%s", e && *e ? e : "/run/e72-mobile/cells");
+		snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	}
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return;
+	if (write(fd, out, (size_t)k) == k)
+		rename(tmp, path);
+	close(fd);
+}
+
 /* DCH timing (os31): the firmware answers each DSP e8 with the uplink 61 for the next frame; a
  * late answer leaves the frame empty. Microsecond histograms: rx descriptor read -> 61 published
  * (after the ring write), poll wake -> first rx read, gaps between rx reads (the DSP reports every
@@ -1996,6 +2113,7 @@ static int mdi_forward(void)
 				const uint8_t *pl = (const uint8_t *)(uintptr_t)(DATA + off);
 				is61 = size >= 30 && pl[7] == 0x3b && pl[9] == 0x61;
 				ul_tb_put(mdi, (const uint8_t *)(uintptr_t)(DATA + off), size);
+				nc_tx((const uint8_t *)(uintptr_t)(DATA + off), size);
 				if (tx_dump)
 					tx_scan((const uint8_t *)(uintptr_t)(DATA + off), size);
 			}
@@ -2066,8 +2184,12 @@ static int mdi_pump(void)
 		}
 		if (!quiet)
 			printf("mdi rx %08x %08x %08x %08x\n", d[0], d[1], d[2], d[3]);
-		if (((d[2] >> 24) & 0x1e) == 0x16)	/* the driver copied len + 10 bytes of the named buffer (mdi_rx_buffer) */
+		if (((d[2] >> 24) & 0x1e) == 0x16) {	/* the driver copied len + 10 bytes of the named buffer (mdi_rx_buffer) */
 			win_shadow_sync(d[3] - 0x140000u, (uint32_t)__builtin_bswap16(d[1] & 0xffff) + 10);
+			uint32_t off = d[3] - 0x140000u, len = (uint32_t)__builtin_bswap16(d[1] & 0xffff) + 10;
+			if (off < 0x80000u && len <= 0x80000u - off)
+				nc_rx((const uint8_t *)(uintptr_t)(DSP_BUF + off), len);
+		}
 		/* E5RT_RX_DUMP=1 (e72-linux): payload of DSP -> AP messages (type 16/17, already copied
 		 * into the window by the driver), first 64 bytes, at most 4000 lines */
 		{
@@ -2298,6 +2420,7 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 		isi_identity_report();
 		os_fired += isi_os_timer_service();
 		schedule();
+		nc_flush();
 		if (mdi_pump() || drain())
 			return 1;
 #if FW_E72
@@ -2333,6 +2456,7 @@ static int serve(unsigned seconds)
 		isi_identity_report();
 		os_fired += isi_os_timer_service();
 		schedule();
+		nc_flush();
 		if (mdi_pump())
 			return 1;
 		if (w[1].revents & POLLIN) {
