@@ -44,4 +44,9 @@ Live environment (all optional except the first three for registration):
 | `E5RT_INV_LOG=1` | `inv` (invalidate ranges), `dltb` / `ultb` (DCH blocks) lines; too heavy at HSDPA rates |
 | `E5RT_DSP_DIRECT=1` | map the real DSP window (kernel 4, mdi buffers mode 2). BREAKS the DSP link: do not use |
 
+Live sniffer (e72-linux, `sniff_tap.c`, no variable): while `/run/e72-sniff.sock` exists (e72-linux `e72-sniff`
+listens there), every MDI message goes to it as one unix datagram (`'E' 'T' 1 <direction> <descriptor> <monotonic us>
+<payload>`), sent without waiting, Kc of f0/14 zeroed; the socket is looked for once a second, nothing is done without
+it. e72-sniff turns the stream into GSMTAP for Wireshark.
+
 Packet data: `../e5gprs.c` (`E5GPRS_DELAY=20 e5gprs <apn>`), status in ../README.md.

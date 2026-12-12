@@ -50,6 +50,7 @@
 #include "identity_runtime.h"
 #include "kasumi_runtime.h"
 #include "meas_tap.h"
+#include "sniff_tap.h"	/* e72-linux: the live copy of the DSP link for e72-sniff */
 #include "thumb_redirect.h"
 #include "fw_entry.h"
 #include "e72rr.h"
@@ -1764,6 +1765,7 @@ static uint64_t now_us(void)
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (uint64_t)t.tv_sec * 1000000u + t.tv_nsec / 1000;
 }
+
 static void lat_add(unsigned *h, uint32_t *max, uint32_t us)
 {
 	h[us < 1000 ? 0 : us < 2000 ? 1 : us < 4000 ? 2 : us < 8000 ? 3 : us < 16000 ? 4 : 5]++;
@@ -2118,6 +2120,11 @@ static int mdi_forward(void)
 					tx_scan((const uint8_t *)(uintptr_t)(DATA + off), size);
 			}
 		}
+		if (sniff_active()) {
+			uint32_t off = d[3] + 0x10000000u - DATA_PA, size = __builtin_bswap16(d[1] & 0xffff) + 6;
+			int pl = d[2] >> 24 == 6 && off < DATA_SIZE && size <= DATA_SIZE - off;
+			sniff_tap_msg(now_us(), 1, d, pl ? (const uint8_t *)(uintptr_t)(DATA + off) : NULL, pl ? size : 0);
+		}
 		ssize_t n = e72rr_write(RR_S_MDI_WRITE, mdi, d, sizeof(d));
 		if (n == sizeof(d) && is61 && msg_armed && t_last_rx)
 			lat_add(lat61, &lat61_max, (uint32_t)(now_us() - t_last_rx));
@@ -2187,9 +2194,16 @@ static int mdi_pump(void)
 		if (((d[2] >> 24) & 0x1e) == 0x16) {	/* the driver copied len + 10 bytes of the named buffer (mdi_rx_buffer) */
 			win_shadow_sync(d[3] - 0x140000u, (uint32_t)__builtin_bswap16(d[1] & 0xffff) + 10);
 			uint32_t off = d[3] - 0x140000u, len = (uint32_t)__builtin_bswap16(d[1] & 0xffff) + 10;
-			if (off < 0x80000u && len <= 0x80000u - off)
+			if (off < 0x80000u && len <= 0x80000u - off) {
 				nc_rx((const uint8_t *)(uintptr_t)(DSP_BUF + off), len);
-		}
+				if (sniff_active())
+					sniff_tap_msg(now_us(), 0, d, (const uint8_t *)(uintptr_t)(DSP_BUF + off), len);
+			} else
+				if (sniff_active())
+					sniff_tap_msg(now_us(), 0, d, NULL, 0);
+		} else
+			if (sniff_active())
+				sniff_tap_msg(now_us(), 0, d, NULL, 0);
 		/* E5RT_RX_DUMP=1 (e72-linux): payload of DSP -> AP messages (type 16/17, already copied
 		 * into the window by the driver), first 64 bytes, at most 4000 lines */
 		{
@@ -2421,6 +2435,7 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 		os_fired += isi_os_timer_service();
 		schedule();
 		nc_flush();
+		sniff_tap_check(now_us());
 		if (mdi_pump() || drain())
 			return 1;
 #if FW_E72
@@ -2457,6 +2472,7 @@ static int serve(unsigned seconds)
 		os_fired += isi_os_timer_service();
 		schedule();
 		nc_flush();
+		sniff_tap_check(now_us());
 		if (mdi_pump())
 			return 1;
 		if (w[1].revents & POLLIN) {
