@@ -11,6 +11,8 @@ int isi_sim_open(const char *device,int embedded);
 int isi_sim_embedded(void);
 int isi_sim_fd(void);
 unsigned int isi_sim_timeout(void);
+unsigned int isi_sim_wait(unsigned int cap);	/* e72-linux: the next HAL timer, at most cap ms (1 while the card talks) */
+unsigned int isi_sim_timer_fires(void);
 void isi_sim_attach(void);
 void isi_sim_service(void);
 void isi_sim_rx_service(void);	/* e72-linux: RX FIFO portions during a card transaction (after schedule) */

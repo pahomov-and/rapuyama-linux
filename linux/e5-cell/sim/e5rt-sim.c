@@ -2326,6 +2326,54 @@ static int ramdrives(void)
 }
 
 static int serve(unsigned seconds);
+
+/* e72-linux: how long the loop sleeps. It used to wake every 2 ms whatever happened (1 ms while the SIM talks):
+ * in idle 99.2 % of those polls found nothing (rec 20261212-002, 20 s: 6667 of 6721; the rest an MDI, backend or SIM
+ * descriptor, and an OS timer about once a second), ~335 wake-ups a second, 5 % of the CPU at 597 MHz.
+ * Everything that wakes the firmware comes through a descriptor (MDI rx/tx/event interrupts, phonet0 frames, the SIM
+ * bridge) or a timer (the SIM HAL's, the OS timers'); what the firmware sends out (DSP, host queue) goes in the same
+ * iteration. So: while something happens (a descriptor event, a timer fired, a firmware task still ready or SBIF
+ * sectors queued within IDLE_HOLD) as before; quiet longer: until the next HAL or OS timer, at most E5RT_IDLE_MS
+ * (default 2 = as before). Never in the first IDLE_AFTER: with 100 ms sleeps from the start (2026-12-13, rec/004) the
+ * firmware's message allocator ran dry 6 s in (allocate of the first host frame, MTC 15/02, failed: reset 0x16 from
+ * the fatal path c63ce076), though its ready list was empty and its 6 ms start-up timer chain ran as in good boots;
+ * why is not known yet, so the start keeps the old pace. The ready list: the scheduler struct E72_SCHED +0x14 (the
+ * head, ffffffff = none; schedule() runs one task per call). */
+#define IDLE_HOLD_US 20000u
+#define IDLE_AFTER_US 120000000u
+static unsigned idle_ms = 2;
+static uint64_t loop_busy, loop_start;
+static unsigned loop_os_fired, loop_hal_fires;
+
+static int sbif_pending(void)
+{
+	if (!sbif_attached)
+		return 0;
+	uint32_t queue = *(const uint32_t *)(uintptr_t)(SBIF_CONTROL + 8);
+	return queue && sbif_guest(queue, 4) && *(const uint32_t *)(uintptr_t)queue;
+}
+
+/* after the iteration's services: did anything happen? */
+static void loop_note(int polled, unsigned os_fired_total)
+{
+	unsigned hal = isi_sim_timer_fires();
+	uint64_t now = now_us();
+	if (!loop_start)
+		loop_start = now;
+	if (polled > 0 || os_fired_total != loop_os_fired || hal != loop_hal_fires || sbif_pending() ||
+	    *(const volatile uint32_t *)(uintptr_t)(SCHED + 0x14) != 0xffffffffu)
+		loop_busy = now;
+	loop_os_fired = os_fired_total;
+	loop_hal_fires = hal;
+}
+
+static int loop_timeout(void)
+{
+	uint64_t now = now_us();
+	if (idle_ms <= 2 || !loop_start || now - loop_start < IDLE_AFTER_US || now - loop_busy < IDLE_HOLD_US)
+		return (int)isi_sim_timeout();
+	return (int)isi_sim_wait(isi_os_timer_wait(idle_ms));
+}
 static uint64_t monotonic_ms(void)
 {
 	if (e72rr_replaying())	/* e72-linux: as now_us */
@@ -2426,7 +2474,8 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 	for (uint64_t end = monotonic_ms() + seconds * 1000ull; e72rr_iter(RR_S_ITER_LIVE, monotonic_ms() < end, checkpoint);) {
 		struct pollfd w[2] = {{.fd = mdi, .events = POLLIN | POLLPRI}, {.fd = isi_sim_fd(), .events = POLLIN}};
 		log_ms = (uint32_t)monotonic_ms();
-		if (e72rr_poll(RR_S_POLL_LIVE, w, isi_sim_embedded() ? 2 : 1, POLL_TIMEOUT(isi_sim_embedded() ? (int)isi_sim_timeout() : 100)) < 0 && errno != EINTR)
+		int polled = e72rr_poll(RR_S_POLL_LIVE, w, isi_sim_embedded() ? 2 : 1, POLL_TIMEOUT(isi_sim_embedded() ? loop_timeout() : 100));
+		if (polled < 0 && errno != EINTR)
 			return 1;
 		e72rr_alarm(2);
 		sbif_service();
@@ -2438,6 +2487,7 @@ static int live(const char *device, int probe_dev, int probe_res, unsigned secon
 		sniff_tap_check(now_us());
 		if (mdi_pump() || drain())
 			return 1;
+		loop_note(polled, os_fired);
 #if FW_E72
 		gps_service();
 #endif
@@ -2460,7 +2510,8 @@ static int serve(unsigned seconds)
 	for (uint64_t end = monotonic_ms() + seconds * 1000ull;
 	     e72rr_iter(RR_S_ITER_SERVE, (!seconds || monotonic_ms() < end) && !hs_stop, checkpoint);) {
 		struct pollfd w[3] = {{.fd = mdi, .events = POLLIN | POLLPRI}, {.fd = backend, .events = POLLIN}, {.fd = isi_sim_fd(), .events = POLLIN}};
-		if (e72rr_poll(RR_S_POLL_SERVE, w, isi_sim_embedded() ? 3 : 2, POLL_TIMEOUT(isi_sim_embedded() ? (int)isi_sim_timeout() : 100)) < 0 && errno != EINTR)
+		int polled = e72rr_poll(RR_S_POLL_SERVE, w, isi_sim_embedded() ? 3 : 2, POLL_TIMEOUT(isi_sim_embedded() ? loop_timeout() : 100));
+		if (polled < 0 && errno != EINTR)
 			return 1;
 		t_wake = now_us();
 		log_ms = (uint32_t)(t_wake / 1000);
@@ -2503,6 +2554,7 @@ static int serve(unsigned seconds)
 		}
 		if (drain())
 			return 1;
+		loop_note(polled, os_fired);
 		e72rr_alarm(0);
 		if (msg_trace)
 			msg_trace_flush();
@@ -2811,6 +2863,13 @@ static int e5rt_main(int argc, char **argv)
 #if MEAS_TAP
 		meas_tap_init();	/* E5RT_MEAS_TAP=<file|fifo>, off by default */
 #endif
+		{	/* e72-linux: E5RT_IDLE_MS, the longest quiet sleep (loop_timeout) */
+			const char *v = getenv("E5RT_IDLE_MS");
+			int ms = v ? atoi(v) : 2;
+			idle_ms = ms < 2 ? 2u : ms > 1000 ? 1000u : (unsigned)ms;
+			if (idle_ms > 2)
+				printf("idle: quiet sleeps up to %u ms (E5RT_IDLE_MS)\n", idle_ms);
+		}
 		return live(argv[3], probe_dev, probe_res, seconds, packet_device);	/* e72-linux: END in main */
 	}
 	if (identity_test)

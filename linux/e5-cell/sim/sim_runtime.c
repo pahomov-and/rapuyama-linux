@@ -166,6 +166,12 @@ unsigned int isi_sim_timeout(void){
 	unsigned int wait=timer_wait(),limit=device>=0 && sim_io_recent ? 1 : 2;	/* e72-linux: 1 ms while the card talks */
 	return wait<limit ? wait : limit;
 }
+/* e72-linux: the same with another cap for a quiet loop (e5rt-sim.c loop_timeout); 1 ms while the card talks */
+unsigned int isi_sim_wait(unsigned int cap){
+	unsigned int wait=timer_wait(),limit=device>=0 && sim_io_recent ? 1 : cap;
+	return wait<limit ? wait : limit;
+}
+unsigned int isi_sim_timer_fires(void){return timer_fires;}
 int isi_sim_open(const char *path,int embedded){
 	embedded_mode=embedded;
 	if(!path){

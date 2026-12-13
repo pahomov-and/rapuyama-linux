@@ -8,6 +8,7 @@ void isi_os_timer_patches(void);
 int isi_os_timer_selftest(void);
 void isi_os_timer_attach(void);
 unsigned int isi_os_timer_service(void);
+unsigned int isi_os_timer_wait(unsigned int cap);	/* e72-linux: ms to the earliest active timer, at most cap */
 void isi_os_timer_dump(void);
 void isi_os_timer_offline(void);
 int isi_os_timer_live_selftest(void);

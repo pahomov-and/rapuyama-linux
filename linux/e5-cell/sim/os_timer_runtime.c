@@ -230,6 +230,17 @@ uint32_t isi_os_timer_checkpoint(uint32_t crc){
 	return crc;
 }
 
+/* e72-linux: ms to the earliest active timer, at most cap; from the clock of the last service or timer call (no read
+   of its own: the loop wakes late by at most the rest of that iteration) */
+unsigned int isi_os_timer_wait(unsigned int cap){
+	if(!live_clock){return cap;}
+	uint64_t earliest=UINT64_MAX;
+	for(unsigned i=0;i<POOL;i++){if(timers[i].active && timers[i].deadline<earliest){earliest=timers[i].deadline;}}
+	if(earliest==UINT64_MAX){return cap;}
+	uint64_t ms=earliest>now ? (earliest-now+999)/1000 : 0;
+	return ms<cap ? (unsigned int)ms : cap;
+}
+
 unsigned int isi_os_timer_service(void){
 	if(!live_clock){return 0;}
 	for(unsigned i=0;i<IDS;i++){
