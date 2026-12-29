@@ -10,10 +10,15 @@
 #   rapuyama_sim.ko  build-e72-cell/drivers/misc/rapuyama_sim.ko (same kernel build as the Image)
 #   imei             15 digits, written by hand; read only by e72rt (E5RT_IMEI_FILE), never printed here
 #   e72-rec-stop.sh  e72-linux: ends a flight recording into rec/NNN/ (E5RT_REC=1 in debug.env, see below)
+#   dsppatch         e72-linux: the modem DSP patch (written and hidden by the kernel), when this (empty) file exists
+#   e72-modem-recover.sh, autoreboot   e72-linux: reboot when the modem died, if the (empty) file autoreboot exists
 # Steps: same-boot ISASW images (e72mem debugfs) -> /run/e72img (8 MB tmpfs, removed once e72rt has
 # loaded them), sim bridge, phonet0 up at >= 60 s uptime, e72rt live, registration (pnping 20 x 5 s).
 # /run/e72-mobile/state = starting, registered, not-registered, no-imei, bad-imei, too-late, unavailable,
-# stopped. Optional: MEAS=<file|fifo under /run> turns the measurement tap on (E5RT_MEAS_TAP, meas_tap.h),
+# stopped. From e72rt there: sim-stalled (the firmware's SIM link is lost until reboot), dsp-slip (e72-linux:
+# "<count> <uptime>" of the DSP's f0/8c, apparently a paging failure after a frame slip; e72-gprsd restarts the
+# radio when the service does not come back, e5rt-sim.c dsp_slip_report), cells (the neighbour cells measured).
+# Optional: MEAS=<file|fifo under /run> turns the measurement tap on (E5RT_MEAS_TAP, meas_tap.h),
 # MEAS_FILTER=dev:res,.. (default 7c:38). Debug traces stay off (they stall the DSP link on the E5).
 CELL=${CELL:-/card/linux/cell}
 RUN=${RUN:-/run/e72-mobile}
@@ -155,10 +160,31 @@ grep -q '^rapuyama_sim ' /proc/modules || insmod "$CELL/rapuyama_sim.ko" || { st
 while [ "$(up)" -lt 60 ]; do $SLEEP 2; done
 ip link set phonet0 up
 
+# modem DSP patch (e72-linux, docs: dsp-firmware.md), with $CELL/dsppatch present: the DSP's next-frame
+# scheduler (DSP program address 0x4e2142 = pa 0x102e2140, firmware 091.004) logs its "next frame programmed
+# too late" error 0x2b039 as a warning instead of a fatal error, which stops the DSP and the modem until a
+# reboot: 'mov #0,t1' -> 'mov #1,t1', word 0x39483d05 -> 0x39483d15. Here, before the runtime starts: the
+# DSP is idle (offline profile), no frame is being scheduled.
+# The secure world checks the DSP code during its watchdog pets and resets the whole phone at the end of a
+# check pass (~3 h) that saw the patch (found 2026-12-28). So the kernel writes the patch and puts the
+# original word back for each pet (secure_wdt.c, rapuyama_swd.patch; confirmed 2026-12-29 over three passes,
+# 8.6 h); a kernel without it gets no patch at all (a plain write to RAM resets the phone within 3 h).
+SWD_PATCH=${SWD_PATCH:-/sys/module/rapuyama_swd/parameters/patch}
+if [ -e "$CELL/dsppatch" ]; then
+	if [ ! -e "$SWD_PATCH" ]; then
+		log "DSP patch not applied: this kernel cannot hide it from the secure watchdog"
+	elif out=$(echo "102e2140 39483d05 39483d15" 2>&1 > "$SWD_PATCH"); then
+		log "DSP patch: a late frame schedule is a warning now, hidden from the pets"
+	else
+		log "DSP patch not applied: ${out:-unexpected word or no secure watchdog}"
+	fi
+fi
+
 # own session (CPU autogroup) + nice -10, like the E5 (DSP answers within its 1 s budget at boot)
 cp "$CELL/e72rt" "$RUN/e72rt" && chmod 700 "$RUN/e72rt"	# run from tmpfs: vfat exec bits depend on the mount options
 setsid nice -n -10 env -i PATH="$PATH" $QUIET $FIFO $IDLE $DBG_ENV E5RT_IMEI_FILE="$RUN/imei" \
 	E5RT_SIM_DEVICE=/dev/rapuyama-sim E5RT_OS_CLOCK=1 E5RT_SIM_STALL_FILE="$RUN/sim-stalled" \
+	E5RT_DSP_SLIP_FILE="$RUN/dsp-slip" \
 	${MEAS:+E5RT_MEAS_TAP="$MEAS"} ${MEAS_FILTER:+E5RT_MEAS_FILTER="$MEAS_FILTER"} \
 	"$RUN/e72rt" "$IMG" --mdi /dev/rapuyama-mdi --backend /dev/rapuyama-isi --seconds 0 \
 	>> "$RUN/e72rt.log" 2>&1 &
@@ -184,6 +210,8 @@ log "modem runtime started (pid $rt, uptime $(up) s)"
 		$SLEEP 30
 	done
 	state stopped "the modem runtime exited (see $RUN/e72rt.log): reboot to try again"
+	# e72-linux: automatic reboot (screen off, no call), if $CELL/autoreboot exists
+	[ -e "$CELL/autoreboot" ] && [ -e "$CELL/e72-modem-recover.sh" ] && CELL=$CELL RUN=$RUN sh "$CELL/e72-modem-recover.sh"
 ) &
 
 # once e72rt has its private copies (the RAM drive line comes after all image loads), give the 8 MB of

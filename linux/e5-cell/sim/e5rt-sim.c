@@ -1705,6 +1705,40 @@ static void nc_rx(const uint8_t *p, uint32_t len)
 	nc.fresh = 1;
 }
 
+/* e72-linux: the DSP's short message f0/8c (descriptor type 04: resource in byte 3, message id in byte 9) was seen
+ * only after the DSP patch of e72-mobile-boot.sh (dsppatch: a late frame schedule, DSP error 0x2b039, is a warning
+ * instead of a fatal stop): one run so far (rec/076, 2026-12-16, patched by hand), 3 times in 1.8 h, about as often
+ * as that error used to stop the modem there, and never in the other recordings (about 36 h of idle). Each time the
+ * DSP's paging grid (its RXLEV reports) had moved 4.6 ms later, one TDMA frame, and 3.8 s (four paging blocks)
+ * later came the 8c: apparently the paging failure report of a DSP that runs a frame behind the air. The firmware
+ * then reselects. Reads with timing taken before the slip all fail; only a cell whose SCH it reads afresh works:
+ * a neighbour's SCH read just before the 8c (registration kept), a power scan within about 5 s, or once only the
+ * firmware's own scan 20 minutes later (docs: dsp-firmware.md).
+ * Each 8c: a line on stdout and, live only, E5RT_DSP_SLIP_FILE (e72-mobile-boot.sh: $RUN/dsp-slip) =
+ * "<8c count> <seconds since boot>"; e72-gprsd restarts the radio when the service does not come back.
+ * Only watches: the firmware gets the message as before, a replay does not diverge. */
+static unsigned dsp_slips;
+static void dsp_slip_report(void)
+{
+	uint64_t ms = monotonic_ms();
+	dsp_slips++;
+	printf("DSP: f0/8c (paging failed after a frame slip?), %u since start\n", dsp_slips);
+	const char *f = getenv("E5RT_DSP_SLIP_FILE");
+	if (!f || !*f || e72rr_replaying())
+		return;
+	char tmp[256];
+	if (snprintf(tmp, sizeof(tmp), "%s.tmp", f) >= (int)sizeof(tmp))
+		return;
+	FILE *o = fopen(tmp, "w");
+	if (!o)
+		return;
+	fprintf(o, "%u %llu.%03u\n", dsp_slips, (unsigned long long)(ms / 1000), (unsigned)(ms % 1000));
+	if (fclose(o) == 0)
+		rename(tmp, f);
+	else
+		unlink(tmp);
+}
+
 static void nc_flush(void)
 {
 	uint64_t now = monotonic_ms();
@@ -2191,6 +2225,8 @@ static int mdi_pump(void)
 		}
 		if (!quiet)
 			printf("mdi rx %08x %08x %08x %08x\n", d[0], d[1], d[2], d[3]);
+		if ((d[2] >> 24) == 0x04 && (d[0] >> 24) == 0xf0 && ((d[2] >> 8) & 0xff) == 0x8c)
+			dsp_slip_report();	/* short form: the descriptor is the message (f0/8c) */
 		if (((d[2] >> 24) & 0x1e) == 0x16) {	/* the driver copied len + 10 bytes of the named buffer (mdi_rx_buffer) */
 			win_shadow_sync(d[3] - 0x140000u, (uint32_t)__builtin_bswap16(d[1] & 0xffff) + 10);
 			uint32_t off = d[3] - 0x140000u, len = (uint32_t)__builtin_bswap16(d[1] & 0xffff) + 10;
