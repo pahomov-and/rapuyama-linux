@@ -16,6 +16,10 @@
 RB_LIT(KRunBlobName, RB_NAME);
 RB_LIT(KRunBlobLdd, RB_NAME ".ldd");
 
+// e72pwr: one trace record = {32 kHz counter, header, header2, context, a1, a2, a3}
+const TInt KPwrRecWords=7;
+const TInt KGatedWords=5;
+
 // returned buffer = up to 32 words the blob wrote (sig/sum + cp15 cpu id)
 const TInt KRunBlobOutBytes=32*4;
 
@@ -59,7 +63,8 @@ class RRunBlob : public RBusLogicalChannel{
 			EControlHookCbus, EControlHookCbusRead, EControlHookCbusRemove,
 			EControlModemReset, EControlPeek,
 			EControlHookBeac8, EControlHookBeac8Read, EControlHookBeac8Remove,
-			EControlWatchService, EControlSaveIsah};
+			EControlWatchService, EControlSaveIsah,
+			EControlPwrStart, EControlPwrRead, EControlPwrStop, EControlRegProbeGated};
 	#ifndef __KERNEL_MODE__
 		TInt Open(){return DoCreate(KRunBlobName, TVersion(1,0,0), KNullUnit, NULL, NULL);}
 		TInt Run(TDes8& aBuf){return DoControl(EControlRunBlob, (TAny*)&aBuf);}
@@ -147,6 +152,18 @@ class RRunBlob : public RBusLogicalChannel{
 		// 0x1f0f1000 (cp15 regs, kernel L1, the L2 tables of the ISASW windows).
 		// aBuf gets 11 words: ttbr0, ttbr1, ttbcr, the 8 L1 descriptors
 		TInt SaveIsah(TDes8& aBuf){return DoControl(EControlSaveIsah, (TAny*)&aBuf);}
+
+		// e72pwr_ldd: a BTrace handler that takes power.dll's traces (category 0xa2, uid 0x2001c181,
+		// which also turns its per-mode idle accounting on) into a ring; Start installs it, Read copies
+		// the new records (KPwrRecWords words each) into aBuf (return = records), Stop puts back the
+		// handler and the filter as they were
+		TInt PwrStart(){return DoControl(EControlPwrStart, NULL);}
+		TInt PwrRead(TDes8& aBuf){return DoControl(EControlPwrRead, (TAny*)&aBuf);}
+		TInt PwrStop(){return DoControl(EControlPwrStop, NULL);}
+		// e72pwr: entries of KGatedWords words {va, gate 1 va, gate 1 mask, gate 2 va, gate 2 mask}, at most
+		// KRegProbeMax: one word each, read with interrupts off only while every given gate has all its mask
+		// bits set (else 0xdeadc6c6), for modules that must not be read with their clock off
+		TInt RegProbeGated(const TDesC8& aEntries, TDes8& aBuf){return DoControl(EControlRegProbeGated, (TAny*)&aEntries, (TAny*)&aBuf);}
 
 		// patch karap's cbus-write fn 0x800b8494 to log every PMIC/CBUS write
 		// {dev,reg,val} into a ram ring (ring[0]=count, 16-byte slots at +4).

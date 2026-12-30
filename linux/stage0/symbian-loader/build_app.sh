@@ -98,6 +98,32 @@ $CXX "${COMMON[@]}" -D_UNICODE -o "$OUT/app.o" "$HERE/$SRC"
 $CXX "${COMMON[@]}" -D_UNICODE -x c++ -o "$OUT/uc_exe_cia.o" "$EKA/euser/epoc/arm/uc_exe.cia"
 $CXX "${COMMON[@]}" -D_UNICODE -o "$OUT/uc_exe.o" "$EKA/euser/epoc/arm/uc_exe.cpp"
 
+check_imports() {
+# The SDK's dsos are newer than the E72 ROM (Symbian 9.3): an import past a ROM dll's last export
+# makes the loader refuse the binary (KErrNotSupported): an exe then does not start at all, AppArc
+# silently skips e72rec. Export counts of the ROM 081.003 dlls (artifacts/rom_core.bin)
+python3 - "$@" <<'PYEOF'
+import re, struct, sys
+last = {"euser": 2229, "efsrv": 351, "ekern": 1162, "apmime": 118, "iscapi": 32}
+bad = []
+for path in sys.argv[1:]:
+	e = open(path, "rb").read()
+	n, code, imp = struct.unpack_from("<I", e, 0x54)[0], struct.unpack_from("<I", e, 0x64)[0], struct.unpack_from("<I", e, 0x6c)[0]
+	p = imp + 4
+	for _ in range(n):
+		off, num = struct.unpack_from("<II", e, p)
+		p += 8
+		dll = re.sub(r"\{.*", "", e[imp + off:e.index(b"\0", imp + off)].decode()).lower()
+		for o in struct.unpack_from("<%dI" % num, e, p):
+			ordinal = struct.unpack_from("<I", e, code + o)[0] & 0xffff
+			if ordinal > last.get(dll, 1 << 16):
+				bad.append("%s: %s ordinal %d > %d" % (path, dll, ordinal, last[dll]))
+		p += 4 * num
+if bad:
+	sys.exit("imports missing from the E72 ROM:\n  " + "\n  ".join(bad))
+PYEOF
+}
+
 echo ">> $NAME: link"
 $LD "${LDFLAGS[@]}" --entry _E32Dll -u _E32Dll \
     "$OUT/ldd.o" "$OUT/d_entry.o" "$OUT/d_entry_cia.o" \
@@ -113,6 +139,8 @@ $LD "${LDFLAGS[@]}" --entry _E32Startup -u _E32Startup \
     --targettype=EXE --uid1=0x1000007a --uid2=0x100039ce --uid3="$UID3" \
     --linkas="${NAME}_0x$UHEX{000a0000}[$UHEX].exe" --libpath="$DRV/import" \
     --capability="${EXE_CAPS:-all}" --compressionmethod=none
+
+check_imports "$OUT/$NAME.ldd" "$OUT/${NAME}_0x$UHEX.exe"
 
 echo ">> $NAME: sis"
 W="$OUT/sis"
@@ -140,29 +168,7 @@ if [ -n "$REC" ]; then
 		--linkas="e72rec{000a0000}[${RUID#0x}].dll" --libpath="$OUT" \
 		--definput="$HERE/e72rec.def" --capability=all-tcb --compressionmethod=none
 	cp "$OUT/e72rec.dll" "$W/approot/sys/bin/"
-	# The SDK's dsos are newer than the E72 ROM (Symbian 9.3): an import past a ROM dll's last export
-	# makes the loader refuse the binary (KErrNotSupported), and AppArc then silently skips e72rec. Export
-	# counts of the ROM 081.003 dlls (artifacts/rom_core.bin)
-	python3 - "$OUT/e72rec.dll" "$OUT/${NAME}_0x$UHEX.exe" <<'PYEOF'
-import re, struct, sys
-last = {"euser": 2229, "efsrv": 351, "apmime": 118, "iscapi": 32}
-bad = []
-for path in sys.argv[1:]:
-	e = open(path, "rb").read()
-	n, code, imp = struct.unpack_from("<I", e, 0x54)[0], struct.unpack_from("<I", e, 0x64)[0], struct.unpack_from("<I", e, 0x6c)[0]
-	p = imp + 4
-	for _ in range(n):
-		off, num = struct.unpack_from("<II", e, p)
-		p += 8
-		dll = re.sub(r"\{.*", "", e[imp + off:e.index(b"\0", imp + off)].decode()).lower()
-		for o in struct.unpack_from("<%dI" % num, e, p):
-			ordinal = struct.unpack_from("<I", e, code + o)[0] & 0xffff
-			if ordinal > last.get(dll, 1 << 16):
-				bad.append("%s: %s ordinal %d > %d" % (path, dll, ordinal, last[dll]))
-		p += 4 * num
-if bad:
-	sys.exit("imports missing from the E72 ROM:\n  " + "\n  ".join(bad))
-PYEOF
+	check_imports "$OUT/e72rec.dll"
 	mkdir -p "$W/approot/resource/plugins"
 	# the ECOM registration (registryinfo.rh REGISTRY_INFO): dll e72rec, interface 101f7d87 (data
 	# recognizers), one implementation. Compiled resource as ensymble's rscfile writes it
