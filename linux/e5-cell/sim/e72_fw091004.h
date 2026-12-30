@@ -19,6 +19,8 @@
 #define E72_DATA_SIZE		0x280000u	/* C */
 #define E72_SECURE		0xc6b00000u	/* C pa 0x17fe0000, 0x10000 */
 #define E72_SIM_PATCH_PA	0x100db000u	/* C va c60f0000 (E5 pa 0x100ec000), 0x2000 */
+#define E72_SIM_TX_WAIT		0xc60f0432u	/* C the TX refill handler's (c60f03d8, IRQ b6) poll of register 0x08 bit 0
+					   after it wrote up to 16 bytes (sim_runtime.c tx_wait) */
 #define E72_SIM_PATCH_END	0xc60f0db0u	/* C end of code in the SIM patch window (E5 c60f0db8): the blob ends with ARM
 					   ldr pc veneers into the ISASW, highest referenced entry c60f0ca9, then zeros/state */
 #define E72_TOP_PA		0x17b60000u	/* C 0x180000, holds DSP pool 2 at pa 0x17c90000 (va cb580000) */

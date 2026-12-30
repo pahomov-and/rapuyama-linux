@@ -425,6 +425,25 @@ static void rx_fifo_wait(void){
 	}
 	if(++timeouts<=8){fprintf(stderr,"SIM: RX FIFO empty on a data read, no byte after %u polls (%u)\n",SIM_FIFO_WAIT_POLLS,timeouts);}
 }
+/* e72-linux: the TX refill handler in the patch window (c60f03d8, IRQ b6: the TX FIFO at or below the threshold,
+   15 of 32) writes up to 16 bytes, then polls register 0x08 bit 0 (that level flag) until it clears. When the FIFO
+   had drained before the handler ran, the 16 bytes keep it above the threshold for one character time only (~80 us
+   at the negotiated speed); a trapped poll costs tens of us after 16 trapped writes and can miss that, the flag is
+   set again for good and the handler spins until e72rt's 2 s iteration watchdog ends the runtime (rec/20261214-016,
+   one-shot tick: the handler ran 2.6 ms after the IRQ, 20 300 polls; a native handler takes microseconds). After
+   SIM_TX_WAIT_POLLS reads of 1 there the handler gets 0 and returns. The line is a level: the bridge re-enables b6
+   after the handler (RR_S_IRQ_REENABLE), it fires again while the FIFO is low and the handler writes the next 16
+   bytes, which fit (it only runs with the level at or below 15). E5: the address is not checked, off. Bounded by
+   count, not time (a replay needs no clock record). */
+#define SIM_TX_WAIT_PC		FW(0u, E72_SIM_TX_WAIT)
+#define SIM_TX_WAIT_POLLS	64u
+static void tx_wait(uint32_t pc,struct isi_sim_reg *request){
+	static unsigned int polls,breaks;
+	if(!SIM_TX_WAIT_PC || pc!=SIM_TX_WAIT_PC || request->write || request->offset!=8 || !(request->value&1)){polls=0;return;}
+	if(++polls<SIM_TX_WAIT_POLLS){return;}
+	polls=0;request->value&=~1u;
+	if(++breaks<=8){fprintf(stderr,"SIM: TX refill wait ended after %u polls of the level flag (%u)\n",SIM_TX_WAIT_POLLS,breaks);}
+}
 int isi_sim_fault(siginfo_t *info,void *context){
 	uint32_t address=(uint32_t)(uintptr_t)info->si_addr;
 	if(!isi_sim_active() || address<0xc6038300 || address>=0xc6038330){return 0;}
@@ -441,6 +460,7 @@ int isi_sim_fault(siginfo_t *info,void *context){
 		fprintf(stderr,"SIM MMIO: pc=%08x offset=%02x size=%u write=%u value=%08x\n",pc,request.offset,request.size,request.write,request.value);
 		fatal("register transfer");
 	}
+	tx_wait(pc,&request);
 	if(apdu_trace && (request.offset==0x20 || request.offset==0x24)){run_byte(request.offset==0x20,(uint8_t)request.value);}
 	else if(apdu_trace){	/* control registers; identical consecutive accesses (status polls) logged once, then once more as "repeated" */
 		uint32_t key=request.offset|request.write<<8;
