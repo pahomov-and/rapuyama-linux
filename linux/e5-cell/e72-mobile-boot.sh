@@ -11,7 +11,8 @@
 #   imei             15 digits, written by hand; read only by e72rt (E5RT_IMEI_FILE), never printed here
 #   e72-rec-stop.sh  e72-linux: ends a flight recording into rec/NNN/ (E5RT_REC=1 in debug.env, see below)
 #   dsppatch         e72-linux: the modem DSP patch (written and hidden by the kernel), when this (empty) file exists
-#   e72-modem-recover.sh, autoreboot   e72-linux: reboot when the modem died, if the (empty) file autoreboot exists
+#   e72-modem-recover.sh, autoreboot   e72-linux: reboot when the modem died or its SIM link is lost (sim-stalled),
+#                    if the (empty) file autoreboot exists
 # Steps: same-boot ISASW images (e72mem debugfs) -> /run/e72img (8 MB tmpfs, removed once e72rt has
 # loaded them), sim bridge, phonet0 up at >= 60 s uptime, e72rt live, registration (pnping 20 x 5 s).
 # /run/e72-mobile/state = starting, registered, not-registered, no-imei, bad-imei, too-late, unavailable,
@@ -201,11 +202,18 @@ log "modem runtime started (pid $rt, uptime $(up) s)"
 
 # log cap + death watch for the whole boot
 (
+	sim=
 	while kill -0 $rt 2>/dev/null; do
 		if [ "$(wc -c < "$RUN/e72rt.log")" -gt $LOG_MAX ]; then
 			tail -c $LOG_KEEP "$RUN/e72rt.log" > "$RUN/e72rt.log.tmp"
 			cat "$RUN/e72rt.log.tmp" > "$RUN/e72rt.log"
 			rm -f "$RUN/e72rt.log.tmp"
+		fi
+		# e72-linux: the SIM link lost until reboot (e72rt's sim-stalled): the same automatic reboot, asked once;
+		# it stops e72rt itself before the reboot (a flight recording gets its end)
+		if [ -z "$sim" ] && [ -e "$RUN/sim-stalled" ] && [ -e "$CELL/autoreboot" ] && [ -e "$CELL/e72-modem-recover.sh" ]; then
+			sim=1
+			CELL=$CELL RUN=$RUN sh "$CELL/e72-modem-recover.sh" --sim $rt
 		fi
 		$SLEEP 30
 	done

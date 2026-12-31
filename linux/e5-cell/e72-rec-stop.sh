@@ -3,6 +3,8 @@
 # e72-mobile-boot.sh) cleanly and says where it is. On SIGTERM e72rt leaves its loop, flushes the recording
 # and writes its end record; e72-mobile-boot.sh then adds the exit status to meta.txt. The modem stays off
 # until the next reboot. On the phone: sh /card/linux/cell/e72-rec-stop.sh
+# $RUN/hand-stop marks the stop as the user's: e72-modem-recover.sh (E:\linux\cell\autoreboot) then does not
+# reboot the phone, which would cut a copy of the recording off the card.
 RUN=${RUN:-/run/e72-mobile}
 SLEEP=${SLEEP:-sleep}
 
@@ -19,6 +21,7 @@ rec=$(cat "$RUN/rec" 2>/dev/null)
 [ -n "$rec" ] || { echo "no flight recording in this boot (E5RT_REC=1 in debug.env starts one at boot)"; exit 1; }
 pid=$(cat "$RUN/e72rt.pid" 2>/dev/null)
 if [ -n "$pid" ] && running "$pid"; then
+	: > "$RUN/hand-stop"
 	kill -TERM "$pid"
 	n=0
 	while running "$pid" && [ $n -lt 10 ]; do $SLEEP 1; n=$((n + 1)); done
