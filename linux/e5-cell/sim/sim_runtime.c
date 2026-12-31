@@ -197,6 +197,7 @@ int isi_sim_map(void){
 
 /* e72-linux: site = the recorder's call site; pc = the firmware instruction for RR_S_SIM_TRAP */
 static void sim_silence_watch(const struct isi_sim_reg *request);
+static void sim_pmic_down_watch(uint32_t pending);
 static int reg_io(unsigned int site,uint32_t pc,struct isi_sim_reg *request){
 	if(site==RR_S_SIM_TRAP){sim_io_recent=SIM_IO_ITERATIONS;}
 	if(device>=0){
@@ -225,7 +226,11 @@ static int reg_io(unsigned int site,uint32_t pc,struct isi_sim_reg *request){
 }
 
 static int pmic_io(unsigned int site,struct isi_sim_pmic *request){
-	if(device>=0){return e72rr_ioctl(site,device,ISI_SIM_PMIC,request);}
+	if(device>=0){
+		int ret=e72rr_ioctl(site,device,ISI_SIM_PMIC,request);
+		if(!ret && !request->write && request->device==2 && request->reg==1){sim_pmic_down_watch(request->value);}
+		return ret;
+	}
 	/* embedded: reads are unrestricted, like the bridge (rapuyama_sim.c allowlists writes only) */
 	if(!(embedded_mode && !request->write && request->device>=1 && request->device<=2 && request->reg<0x20) && !((request->device==2 && (request->reg==3 || ((reset_mode || embedded_mode) && request->reg==1))) || (request->device==1 && (request->reg==0x1c || request->reg==0x1d || ((cycle_mode || embedded_mode) && request->reg==0x1e))))){errno=EPERM;return -1;}
 	if(request->write){
@@ -552,6 +557,22 @@ static void sim_silence_check(void){
 	if(sim_silent_since && sim_now-sim_silent_since>=SIM_SILENT_US){
 		sim_lost_report("the card gave no byte for 60 s after the firmware's no-answer path (reg 0x04 bits 0xa00)",0,0);
 		sim_silent_since=0;
+	}
+}
+
+/* e72-linux: the same loss, seen at its cause (2026-12-31, rec/071 and card rec 006 of 2026-12-12). Between two
+   STATUS commands something outside the firmware took the card down: at the next clock start PMIC 1.1c/1.1d read
+   0402/5dc0 (the state the firmware's own power-down leaves) instead of 0488 and a small count, and Gazoo 2.01 has
+   bit 0x2000 = PMIC SIM interrupt 13 pending. Its firmware handler (table E72_PMIC_IRQ_TABLE, c60f08f3 in the SIM
+   patch window) powers the card down and posts event 6 (7 if the card was not ready) to the SIM state machine,
+   which takes it to the same recovery state as a missing answer (c6392117); gazoo_service never dispatches it while
+   the card is idle (state 1), the firmware clears it in its no-answer path. That recovery then fails: 1.1c stays
+   040a where a working re-activation reads 0408 and raises SIM interrupt b4 (rec 041 and the other overflow losses).
+   Bit 0x2000 was set in no other 2.01 read of 145 recordings (117319 reads), so any read of it, once the card
+   has answered, reports the link lost at once (the silence watch above needs 60 s more). Only watches. */
+static void sim_pmic_down_watch(uint32_t pending){
+	if((pending&0x2000) && sim_card_answered){
+		sim_lost_report("the PMIC took the card down (Gazoo 2.01 bit 0x2000, PMIC SIM interrupt 13)",13,pending&0xffff);
 	}
 }
 
