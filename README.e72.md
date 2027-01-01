@@ -11,7 +11,7 @@ the Nokia E72 (RM-530). The system build, the desktop and the documentation live
 | Path | What |
 |---|---|
 | `linux/stage0` | the Symbian side: the LinuxE72 loader app (`linuxe72.sis`), `e72logs`, `e72dump` |
-| `linux/initramfs` | the first scripts of Linux: `init.sh`, the E72 boot hook `e72-boot.sh` and helpers |
+| `linux/initramfs` | the first scripts of Linux: `init.sh`, the E72 hooks `e72-boot.sh` (boot) and `e72-shutdown.sh` (reboot, power off) and helpers |
 | `linux/e5-cell` | the modem runtime `e72rt` (Nokia's own modem firmware run as a Linux process), `e5gprs`, `pnping`, the `e72mem` module, the flight recorder (`sim/e72rr.c`), the modem boot script `e72-mobile-boot.sh` |
 
 Not used by e72-linux: `linux/boot/e72*.dts` and `linux/kernel/build-e72*.sh` (the kernel, its

@@ -58,8 +58,13 @@ config() {
 	S --set-val RAPUYAMA_RAM_TOP 0x18000000
 	I="$(cd "$HERE/../initramfs" && pwd)"; BB="$(realpath "$HERE/../../work/dl/busybox-armv5l")"
 	# upstream init.sh + one hook: /bin/e72-boot (card state, wlan, ssh, wfi) once the shell branch runs
-	awk '{print} /^if grep -q e6.usbsh \/proc\/cmdline; then/ {print "\t[ -x /bin/e72-boot ] && /bin/e72-boot"}' "$I/init.sh" > "$KOUT/init.e72main"
+	# + /bin/e72-shutdown at the start of shutdown_to (the TERM / USR2 trap: reboot, poweroff)
+	awk '{print}
+		/^if grep -q e6.usbsh \/proc\/cmdline; then/ {print "\t[ -x /bin/e72-boot ] && /bin/e72-boot"}
+		/^\tlog "\$1 requested"$/ {print "\t[ -x /bin/e72-shutdown ] && /bin/e72-shutdown \"$1\""}' \
+		"$I/init.sh" > "$KOUT/init.e72main"
 	grep -q e72-boot "$KOUT/init.e72main" || { echo "init hook not inserted"; exit 1; }
+	grep -q e72-shutdown "$KOUT/init.e72main" || { echo "shutdown hook not inserted"; exit 1; }
 	cat > "$KOUT/initramfs.list" <<LIST
 dir /dev 755 0 0
 nod /dev/console 600 0 0 c 5 1
@@ -93,6 +98,7 @@ file /usr/share/udhcpc/default.script $I/e5-dhcp.sh 755 0 0
 slink /usr/bin/ssh dbclient 777 0 0
 file /etc/passwd $I/e72-passwd 644 0 0
 file /bin/e72-boot $I/e72-boot.sh 755 0 0
+file /bin/e72-shutdown $I/e72-shutdown.sh 755 0 0
 file /bin/e72-lights $I/e72-lights.sh 755 0 0
 file /bin/bat $I/e72-bat.sh 755 0 0
 file /bin/kpress $I/e72-kpress.sh 755 0 0

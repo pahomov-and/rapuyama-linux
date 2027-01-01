@@ -11,7 +11,7 @@ Nokia E72 (RM-530). Збирання системи, робочий стіл і 
 | Шлях | Що |
 |---|---|
 | `linux/stage0` | частина для Symbian: застосунок-завантажувач LinuxE72 (`linuxe72.sis`), `e72logs`, `e72dump` |
-| `linux/initramfs` | перші скрипти Linux: `init.sh`, завантажувальний хук E72 `e72-boot.sh` і допоміжні |
+| `linux/initramfs` | перші скрипти Linux: `init.sh`, хуки E72 `e72-boot.sh` (завантаження) і `e72-shutdown.sh` (перезавантаження, вимкнення) і допоміжні |
 | `linux/e5-cell` | середовище модема `e72rt` (власна прошивка модема Nokia як процес Linux), `e5gprs`, `pnping`, модуль `e72mem`, бортовий самописець (`sim/e72rr.c`), завантажувальний скрипт модема `e72-mobile-boot.sh` |
 
 e72-linux не використовує: `linux/boot/e72*.dts` і `linux/kernel/build-e72*.sh` (ядро, його дерева
